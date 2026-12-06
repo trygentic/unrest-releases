@@ -1,0 +1,300 @@
+name: DamnationX to the product catalog
+
+# Publishes a DamnationX release to the launcher's signed, chunked product
+# catalog (unrest-launcher/CHUNKED-UPDATES.md in trygentic/unrest): a TUF
+# repository in the DigitalOcean Spaces bucket, which launchers built with
+# UNREST_PRODUCT_TUF_ROOT and UNREST_PRODUCT_TUF_URL read. DamnationX ships on
+# that path only; it has no entry in the compiled product list.
+#
+# THIS IS LIVE. Unlike the release workflow's draft, the upload's last step
+# (metadata/timestamp.json) makes the version available at once to every
+# launcher whose version is at least `min_launcher`. There is no draft and no
+# un-publish: a later version replaces it. Smoke-test the DamnationX release
+# itself before running this.
+#
+# Run it on its own (Actions > DamnationX to the product catalog), or through
+# the release workflow's damnationx_* inputs.
+#
+# The steps live in the source, unrest-launcher/scripts/release/chunked-catalog.sh,
+# which the local end-to-end test (test-chunked-catalog.sh) runs unchanged:
+#   1. download each archive from DamnationX's GitHub release;
+#   2. package-damnationx.ts checks it: the SHA-256 given here (taken from
+#      DamnationX's release record) before anything is extracted, every file
+#      against PACKAGE.json, links materialized, platform binaries, macOS code
+#      signatures (so this runs on a Mac), generation-relative resources;
+#   3. pull the live catalog's metadata from the bucket's origin (not the CDN);
+#      on the very first run the bucket has none and the catalog starts from
+#      the pinned root in UNREST_PRODUCT_TUF_ROOT;
+#   4. chunk_publish publish, once per archive;
+#   5. upload chunks/, targets/, the new metadata/N.*.json, then
+#      metadata/timestamp.json last; public-read, immutable caching for all but
+#      timestamp.json (60 s). Nothing is ever deleted from the bucket.
+#
+# Settings on this repository (names only):
+#   variables  UNREST_PRODUCT_TUF_ROOT, UNREST_PRODUCT_TUF_URL,
+#              UNREST_PRODUCTS_SPACES_BUCKET, UNREST_PRODUCTS_SPACES_ENDPOINT
+#   secrets    UNREST_TUF_TARGETS_KEY_B64, UNREST_TUF_SNAPSHOT_KEY_B64,
+#              UNREST_TUF_TIMESTAMP_KEY_B64 (base64 of the PKCS#8 DER keys),
+#              UNREST_PRODUCTS_SPACES_KEY_ID, UNREST_PRODUCTS_SPACES_SECRET
+# The signing keys reach only the publish step, which decodes them into a
+# private folder under $RUNNER_TEMP and deletes it; the Spaces key reaches only
+# the upload step.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'DamnationX release tag in trygentic/damnationx, e.g. v1.6.0-beta.13.'
+        required: true
+        type: string
+      archives:
+        description: 'The release archives to publish, as NAME=SHA256 pairs separated by spaces or commas. Take each SHA-256 from DamnationX''s release record (assets_sha256), never from a file downloaded with the archive.'
+        required: true
+        type: string
+      min_launcher:
+        description: 'Oldest launcher version offered this DamnationX: the first launcher built with UNREST_PRODUCT_TUF_ROOT, or later.'
+        required: false
+        type: string
+        default: '0.1.5'
+      source_ref:
+        description: 'Ref in trygentic/unrest for the publishing tools: main, a v* tag, or a commit SHA.'
+        required: false
+        type: string
+        default: 'main'
+  workflow_call:
+    inputs:
+      release:
+        type: string
+        required: true
+      archives:
+        type: string
+        required: true
+      min_launcher:
+        type: string
+        required: false
+        default: '0.1.5'
+      source_ref:
+        type: string
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: trygentic/unrest
+  DAMNATIONX_REPO: trygentic/damnationx
+  # Do not echo private source in public logs through warnings.
+  RUSTFLAGS: --cap-lints allow
+  CARGO_TERM_COLOR: never
+
+jobs:
+  publish:
+    name: Publish DamnationX ${{ inputs.release }}
+    # A Mac: package-damnationx.ts verifies macOS code signatures with codesign.
+    runs-on: macos-15
+    timeout-minutes: 120
+    # One writer at a time for the catalog: this, the release workflow's call
+    # of it, and the scheduled timestamp job ("catalog timestamp") share this
+    # group. A timestamp job running during an upload could otherwise point
+    # timestamp.json back at the older snapshot (CHUNKED-UPDATES.md,
+    # Publishing). GitHub keeps one pending run per group: a newer pending run
+    # cancels an older pending one (never a running one); re-run it if so.
+    concurrency:
+      group: unrest-products-catalog
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCRIPT: unrest-launcher/scripts/release/chunked-catalog.sh
+    steps:
+      - name: Validate inputs
+        env:
+          RELEASE: ${{ inputs.release }}
+          ARCHIVES: ${{ inputs.archives }}
+          MIN_LAUNCHER: ${{ inputs.min_launcher }}
+          REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          set -f
+          # The catalog folder of this run; a new, empty one.
+          echo "REPO=$RUNNER_TEMP/catalog" >> "$GITHUB_ENV"
+          if [[ "$REF" != "main" && ! "$REF" =~ ^v[0-9] && ! "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::source_ref must be main, a v* tag or a commit SHA"; exit 1
+          fi
+          if [[ ! "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::release must be a DamnationX tag like v1.6.0-beta.13"; exit 1
+          fi
+          if [[ ! "$MIN_LAUNCHER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::min_launcher must be a plain x.y.z launcher version"; exit 1
+          fi
+          version=${RELEASE#v}
+          : > "$RUNNER_TEMP/archives.txt"
+          platforms=" "
+          for pair in $(tr ',' ' ' <<<"$ARCHIVES"); do
+            name=${pair%%=*}; sha=${pair#*=}
+            prefix="damnationx-game-and-launcher-$version-"
+            platform=${name#"$prefix"}; platform=${platform%.tar.gz}; platform=${platform%.zip}
+            if [[ "$name" != "$prefix"* || ! "$platform" =~ ^(macos[0-9.]*-arm64|windows-x64|linux-x64|linux-arm64)$ || ! "$name" =~ \.(tar\.gz|zip)$ ]]; then
+              echo "::error::$name is not a damnationx-game-and-launcher-$version-<platform> archive"; exit 1
+            fi
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::$name: the SHA-256 must be 64 lowercase hex digits"; exit 1; fi
+            if [[ "$platforms" == *" $platform "* ]]; then echo "::error::two archives for $platform"; exit 1; fi
+            platforms="$platforms$platform "
+            echo "$name $sha" >> "$RUNNER_TEMP/archives.txt"
+          done
+          [[ -s "$RUNNER_TEMP/archives.txt" ]] || { echo "::error::no archives given"; exit 1; }
+          echo "DamnationX $version for:$platforms(launchers $MIN_LAUNCHER and later)"
+
+      # Only "is it set" reaches this step for secrets, never a value. The
+      # variables are public by nature (a root and two URLs).
+      - name: Check the catalog settings
+        env:
+          ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          URL: ${{ vars.UNREST_PRODUCT_TUF_URL }}
+          BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+          HAS_UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 != '' }}
+          HAS_UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 != '' }}
+          HAS_UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in UNREST_TUF_TARGETS_KEY_B64 UNREST_TUF_SNAPSHOT_KEY_B64 UNREST_TUF_TIMESTAMP_KEY_B64 UNREST_PRODUCTS_SPACES_KEY_ID UNREST_PRODUCTS_SPACES_SECRET; do
+            has="HAS_$name"; [[ "${!has}" == "true" ]] || missing+=("secret $name")
+          done
+          [[ -n "$ROOT" ]] || missing+=("variable UNREST_PRODUCT_TUF_ROOT")
+          [[ -n "$URL" ]] || missing+=("variable UNREST_PRODUCT_TUF_URL")
+          [[ -n "$BUCKET" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_BUCKET")
+          [[ -n "$ENDPOINT" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_ENDPOINT")
+          if [[ ${#missing[@]} -gt 0 ]]; then echo "::error::The chunked catalog is not configured. Missing: ${missing[*]}"; exit 1; fi
+          if [[ ! "$ENDPOINT" =~ ^https://[a-z0-9.-]+/?$ ]]; then echo "::error::UNREST_PRODUCTS_SPACES_ENDPOINT must look like https://sfo3.digitaloceanspaces.com"; exit 1; fi
+          if [[ ! "$BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then echo "::error::UNREST_PRODUCTS_SPACES_BUCKET is not a bucket name"; exit 1; fi
+          # Launchers read UNREST_PRODUCT_TUF_URL; this publishes to the bucket.
+          # A custom CDN domain is fine, but say so when they look unrelated.
+          host=${URL#https://}; host=${host%%/*}
+          if [[ "$host" != "$BUCKET".* ]]; then
+            echo "::warning::UNREST_PRODUCT_TUF_URL ($URL) does not name the bucket $BUCKET. Make sure launchers read the bucket this publishes to."
+          fi
+          echo "Publishing to bucket $BUCKET at $ENDPOINT; launchers read $URL"
+
+      - name: Mint a read-only token for the source
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: source
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-contents: read
+
+      - name: Check out the publishing tools
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ steps.source.outputs.token }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+          # The launcher crate (chunk_publish and its path dependencies) and
+          # the release scripts.
+          sparse-checkout: |
+            unrest-launcher
+            packages
+
+      - name: Check that this source can publish
+        run: |
+          test -f "$SCRIPT" || { echo "::error::This source has no $SCRIPT. Use a newer source_ref."; exit 1; }
+          test -f unrest-launcher/src/products/unrest/native/examples/chunk_publish.rs \
+            || { echo "::error::This source has no chunk_publish. Use a newer source_ref."; exit 1; }
+          echo "Tools from $(git rev-parse HEAD)"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.10
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+
+      # chunk_publish is an example of the launcher crate, so publisher and
+      # launcher share one chunking implementation. Tauri needs the frontend
+      # folder to exist; the publisher never reads it.
+      - name: Build chunk_publish
+        working-directory: unrest-launcher/src/products/unrest/native
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          mkdir -p ../../../../dist/unrest
+          echo '<!doctype html><title>placeholder</title>' > ../../../../dist/unrest/index.html
+          cargo build --locked --release --example chunk_publish
+          ls -l target/release/examples/chunk_publish
+
+      - name: Download the DamnationX archives
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/damnationx"
+          while read -r name _; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/damnationx/$name" \
+              "https://github.com/$DAMNATIONX_REPO/releases/download/$RELEASE/$name" \
+              || { echo "::error::could not download $name from $DAMNATIONX_REPO $RELEASE"; exit 1; }
+          done < "$RUNNER_TEMP/archives.txt"
+          ls -l "$RUNNER_TEMP/damnationx"
+
+      - name: Read the live catalog
+        env:
+          UNREST_PRODUCT_TUF_ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+        run: bash "$SCRIPT" pull "$REPO"
+
+      # The only step that holds the signing keys.
+      - name: Check and publish each archive
+        env:
+          RELEASE: ${{ inputs.release }}
+          UNREST_DAMNATIONX_MIN_LAUNCHER: ${{ inputs.min_launcher }}
+          UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 }}
+          UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 }}
+          UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          export UNREST_DAMNATIONX_VERSION=${RELEASE#v}
+          while read -r name sha; do
+            echo "::group::$name"
+            bash "$SCRIPT" publish-damnationx "$REPO" "$RUNNER_TEMP/damnationx/$name" "$sha"
+            rm -f "$RUNNER_TEMP/damnationx/$name"
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/archives.txt"
+
+      # The only step that holds the bucket's write key. After its last
+      # upload (timestamp.json) the new version is live.
+      - name: Upload to the bucket
+        env:
+          UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+          UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+        run: bash "$SCRIPT" upload "$REPO"
+
+      - name: Summary
+        env:
+          RELEASE: ${{ inputs.release }}
+          MIN_LAUNCHER: ${{ inputs.min_launcher }}
+        run: |
+          {
+            echo "## DamnationX ${RELEASE#v} is in the product catalog"
+            echo
+            echo "For launchers $MIN_LAUNCHER and later. Targets:"
+            find "$REPO/targets" -type f ! -name '.*' | sed 's|.*/[0-9a-f]\{64\}\.|- |'
+            echo
+            echo "Catalog timestamp version $(jq .signed.version "$REPO/metadata/timestamp.json"), expires $(jq -r .signed.expires "$REPO/metadata/timestamp.json")."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The keys' folder is deleted by the script itself; this covers a
+      # cancelled run.
+      - name: Remove keys and work files
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP"/tuf-keys.* "$RUNNER_TEMP"/chunked-catalog.* "$RUNNER_TEMP/catalog" "$RUNNER_TEMP/damnationx"

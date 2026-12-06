@@ -25,3 +25,23 @@ It uses the release's existing signing script to import the Developer ID
 certificate and ask Apple whether notarization access works. It does not build,
 sign, upload, or publish an app. Its temporary keychain and key file are removed
 even if a check fails.
+
+## The product catalog (DamnationX)
+
+Launchers built with the `UNREST_PRODUCT_TUF_ROOT` and `UNREST_PRODUCT_TUF_URL`
+variables also read a signed, chunked product catalog in a DigitalOcean Spaces
+bucket. **Publishing to it is live at once**; there is no draft.
+
+```sh
+# Publish a DamnationX release (each SHA-256 from DamnationX's own release record):
+gh workflow run damnationx-catalog.yml --repo trygentic/unrest-releases \
+  -f release=v1.6.0-beta.13 \
+  -f archives='damnationx-game-and-launcher-1.6.0-beta.13-macos26.2-arm64.tar.gz=<sha256> damnationx-game-and-launcher-1.6.0-beta.13-windows-x64.zip=<sha256>'
+
+# Renew targets and snapshot when "catalog timestamp" says they expire soon:
+gh workflow run catalog-timestamp.yml --repo trygentic/unrest-releases -f resign=true
+```
+
+`catalog timestamp` also runs every three days on its own. GitHub turns that
+schedule off after 60 days without a commit here; re-enable it under Actions
+if that happens, or launchers stop accepting the catalog a week later.

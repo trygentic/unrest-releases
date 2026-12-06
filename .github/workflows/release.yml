@@ -31,6 +31,19 @@ name: release
 #    With them, a tagged run signs the GameGen archives, compiles the list of
 #    those archives into the launcher, and signs the launcher's update archives.
 #
+# 3. The signed, chunked product catalog (CHUNKED-UPDATES.md in the source): a
+#    TUF repository in a DigitalOcean Spaces bucket, read by launchers built
+#    with both of these variables:
+#      UNREST_PRODUCT_TUF_ROOT   base64 of the catalog's pinned 1.root.json
+#      UNREST_PRODUCT_TUF_URL    the catalog's HTTPS base URL (the CDN)
+#    Every launcher this workflow builds gets them when they are set; without
+#    them it has no chunked catalog, as before. DamnationX publishes to that
+#    catalog (damnationx_* inputs, or the "DamnationX to the product catalog"
+#    workflow on its own), which is LIVE at once, not a draft; and the
+#    "catalog timestamp" workflow keeps it fresh. Their keys and bucket
+#    settings are listed in damnationx-catalog.yml. GameGen still ships only
+#    through the compiled product list below.
+#
 # ORDER MATTERS. Apple signing changes an app's bytes, and everything in (2) is
 # a hash or signature of exact bytes. So each app is Apple-signed first and
 # only then archived, hashed and signed for the launcher:
@@ -80,6 +93,19 @@ on:
         required: false
         type: boolean
         default: false
+      damnationx_release:
+        description: 'Optional. A DamnationX release tag in trygentic/damnationx (e.g. v1.6.0-beta.13) to publish to the chunked product catalog in this run. LIVE at once, not part of the draft. Leave empty for none.'
+        required: false
+        type: string
+      damnationx_archives:
+        description: 'With damnationx_release: its archives as NAME=SHA256 pairs, separated by spaces or commas, each SHA-256 from DamnationX''s release record (assets_sha256).'
+        required: false
+        type: string
+      damnationx_min_launcher:
+        description: 'With damnationx_release: the oldest launcher offered it; at most the version of the first launcher built with UNREST_PRODUCT_TUF_ROOT.'
+        required: false
+        type: string
+        default: '0.1.5'
 
 # The source checkout uses a token minted from the release bot GitHub App.
 # GITHUB_TOKEN is read-only everywhere except the one job that drafts a release.
@@ -167,6 +193,41 @@ jobs:
           else
             echo "::error::Apple signing is half configured. Missing secrets: ${missing[*]}. Add them, or remove all five."; exit 1
           fi
+
+      # The launcher compiles in both catalog variables or neither. A set but
+      # malformed root would break every product install in that launcher, so
+      # it is checked here, before an hour of building. Both values are public
+      # (a root of public keys and a URL).
+      - name: See whether the chunked product catalog is configured
+        env:
+          ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          URL: ${{ vars.UNREST_PRODUCT_TUF_URL }}
+          DX_RELEASE: ${{ inputs.damnationx_release }}
+          DX_ARCHIVES: ${{ inputs.damnationx_archives }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$DX_RELEASE" && -z "$DX_ARCHIVES" ]] || [[ -z "$DX_RELEASE" && -n "$DX_ARCHIVES" ]]; then
+            echo "::error::give damnationx_release and damnationx_archives together"; exit 1
+          fi
+          if [[ -z "$ROOT" && -z "$URL" ]]; then
+            echo "Chunked product catalog: off. Launchers are built without UNREST_PRODUCT_TUF_ROOT and UNREST_PRODUCT_TUF_URL."
+            if [[ -n "$DX_RELEASE" ]]; then echo "::error::damnationx_release publishes to the chunked catalog, which is not configured"; exit 1; fi
+            exit 0
+          fi
+          if [[ -z "$ROOT" || -z "$URL" ]]; then
+            echo "::error::Set both UNREST_PRODUCT_TUF_ROOT and UNREST_PRODUCT_TUF_URL, or neither"; exit 1
+          fi
+          # The launcher trims the ends and decodes standard base64 on one line.
+          root=$(printf '%s' "$ROOT" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+          if [[ ! "$root" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
+            || ! printf '%s' "$root" | base64 --decode | jq -e '.signed._type == "root" and .signed.version == 1 and .signed.consistent_snapshot == true' >/dev/null 2>&1; then
+            echo "::error::UNREST_PRODUCT_TUF_ROOT must be the base64 of the catalog's 1.root.json, on one line (base64 -i 1.root.json on a Mac, base64 -w0 on Linux)"; exit 1
+          fi
+          # https, no credentials, query or fragment; a path, if any, ends in /.
+          if [[ ! "$URL" =~ ^https://[^/?#@]+(/([^?#]*/)?)?$ ]]; then
+            echo "::error::UNREST_PRODUCT_TUF_URL must be an https:// base URL whose path, if any, ends in /"; exit 1
+          fi
+          echo "Chunked product catalog: on. Launchers read $URL, root $(printf '%s' "$root" | base64 --decode | sha256sum | cut -c1-16)."
 
       - name: Mint a read-only token for the source
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
@@ -848,11 +909,22 @@ jobs:
         run: cp "$RUNNER_TEMP/catalog/products-v1.json" src/products/unrest/native/products-v1.json
 
       # Only PUBLIC keys reach the build. `--updater` turns on self-update.
+      # The chunked catalog's pinned root and URL are compiled in (option_env!)
+      # whenever both are set; `validate` checked them. A variable that is set
+      # but empty would count as set, so empty ones are removed.
       - name: Package the launcher
         env:
           UNREST_UPDATER_PUBLIC_KEY: ${{ vars.UNREST_UPDATER_PUBLIC_KEY }}
           UNREST_PRODUCT_PUBLIC_KEY: ${{ needs.catalog.result == 'success' && vars.UNREST_PRODUCT_PUBLIC_KEY || '' }}
+          UNREST_PRODUCT_TUF_ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          UNREST_PRODUCT_TUF_URL: ${{ vars.UNREST_PRODUCT_TUF_URL }}
         run: |
+          if [[ -n "$UNREST_PRODUCT_TUF_ROOT" && -n "$UNREST_PRODUCT_TUF_URL" ]]; then
+            echo "Chunked product catalog: compiled in ($UNREST_PRODUCT_TUF_URL)."
+          else
+            unset UNREST_PRODUCT_TUF_ROOT UNREST_PRODUCT_TUF_URL
+            echo "Chunked product catalog: not compiled in."
+          fi
           if [[ -n "$UNREST_UPDATER_PUBLIC_KEY" ]]; then
             bun scripts/package-beta.ts --target=${{ matrix.target }} --updater
           else
@@ -1133,3 +1205,20 @@ jobs:
             --draft --prerelease \
             --title "Unrest ${TAG#v}" \
             --notes "Beta build. Unrest Launcher ${LAUNCHER_VERSION:-${TAG#v}} with GameGen ${gamegen}. ${platforms} ${signing} Check downloads against SHA256SUMS before running them."
+
+  # DamnationX goes to the signed, chunked product catalog only (no compiled
+  # entry, no archive in the draft). It needs nothing built here, so it runs
+  # alongside the rest, with the tools from the same source commit. Its upload
+  # is LIVE at once for launchers at or above damnationx_min_launcher; the
+  # launcher draft can follow. See damnationx-catalog.yml.
+  damnationx:
+    name: DamnationX to the product catalog
+    needs: validate
+    if: ${{ inputs.damnationx_release != '' }}
+    uses: ./.github/workflows/damnationx-catalog.yml
+    with:
+      release: ${{ inputs.damnationx_release }}
+      archives: ${{ inputs.damnationx_archives }}
+      min_launcher: ${{ inputs.damnationx_min_launcher }}
+      source_ref: ${{ needs.validate.outputs.source_sha }}
+    secrets: inherit
