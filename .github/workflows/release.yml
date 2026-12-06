@@ -4,7 +4,7 @@ name: release
 # source and collects the packages into a DRAFT release in this repository.
 #
 # The launcher is built for macOS (Apple Silicon), Windows (x64) and Linux
-# (x64, an AppImage); GameGen for macOS and Windows only. `platforms` narrows
+# (x64 and ARM64, an AppImage each); GameGen for macOS and Windows only. `platforms` narrows
 # that.
 #
 # GameGen is the slow part. It can be built here, or on our own machines by
@@ -85,7 +85,7 @@ on:
         required: false
         type: string
       platforms:
-        description: 'Which platforms this release ships. "all": macOS, Windows and the Linux (x64) launcher. "macos-windows": no Linux file. "macos": nothing for Windows or Linux is built, listed or released.'
+        description: 'Which platforms this release ships. "all": macOS, Windows and the Linux launcher (x64 and ARM64). "macos-windows": no Linux file. "macos": nothing for Windows or Linux is built, listed or released.'
         required: false
         type: choice
         options:
@@ -170,7 +170,7 @@ jobs:
             macos-windows)
               echo "Platforms in this run: macOS (Apple Silicon) and Windows (x64). No Linux launcher." ;;
             all)
-              echo "Platforms in this run: macOS (Apple Silicon), Windows (x64) and the Linux (x64) launcher. There is no Linux GameGen." ;;
+              echo "Platforms in this run: macOS (Apple Silicon), Windows (x64) and the Linux launcher (x64 and ARM64). There is no Linux GameGen." ;;
             *) echo "::error::platforms must be all, macos-windows or macos"; exit 1 ;;
           esac
 
@@ -306,6 +306,10 @@ jobs:
           # a source that knows the Linux launcher. Both came in together.
           if [[ "$PLATFORMS" != "macos" ]] && ! grep -q -- '--platforms=' unrest-launcher/scripts/release/create-launcher-manifest.ts; then
             echo "::error::This source cannot write an update manifest for platforms=$PLATFORMS (create-launcher-manifest.ts has no --platforms=). Build a newer commit, or use platforms=macos."; exit 1
+          fi
+          # "all" ships a Linux ARM64 launcher, whose update the manifest must name.
+          if [[ "$PLATFORMS" == "all" ]] && ! grep -q "linux-aarch64" unrest-launcher/scripts/release/manifest.ts; then
+            echo "::error::This source cannot write an update manifest for the Linux ARM64 launcher (scripts/release/manifest.ts has no linux-aarch64), which platforms=all ships. Build a newer commit, or use platforms=macos-windows."; exit 1
           fi
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
             --jq '.[] | {tag_name, draft, assets: [.assets[] | {name}]}' | jq -s . > "$RUNNER_TEMP/releases.json"
@@ -826,7 +830,7 @@ jobs:
       fail-fast: false
       matrix:
         # macOS always; Windows unless this is a macOS-only release; Linux
-        # (x64) only for `platforms: all`. Linux builds on Ubuntu 22.04 on
+        # (x64 and ARM64) only for `platforms: all`. Linux builds on Ubuntu 22.04 on
         # purpose: an AppImage runs where glibc is at least the build
         # machine's, so 22.04 (glibc 2.35) keeps Ubuntu 22.04 and Debian 12.
         # GitHub's own machines only: this public repository has no
@@ -836,7 +840,7 @@ jobs:
           && '[{"runner":"macos-15","target":"aarch64-apple-darwin"}]'
           || inputs.platforms == 'macos-windows'
           && '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
-          || '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"}]') }}
+          || '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},{"runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     defaults:
@@ -1046,7 +1050,9 @@ jobs:
           set -euo pipefail
           bundles="$CARGO_TARGET_DIR/${{ matrix.target }}/release/bundle"
           ls -l "$bundles/appimage" "$bundles/deb"
-          test -f "$bundles/appimage/Unrest_$(jq -r .version package.json)_amd64.AppImage"
+          # Tauri names the AppImage amd64 on x64 and aarch64 on ARM64.
+          arch=${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'amd64' || 'aarch64' }}
+          test -f "$bundles/appimage/Unrest_$(jq -r .version package.json)_$arch.AppImage"
 
       # macOS: the zipped app, plus its update archive when updates are on.
       # Windows: the NSIS installer, which is also the update archive.
@@ -1125,7 +1131,8 @@ jobs:
             need "Windows GameGen receipt" 'gamegen-package-*-windows-msvc.json'
           fi
           if [[ "$PLATFORMS" == "all" ]]; then
-            need "Linux launcher AppImage" 'Unrest_*_amd64.AppImage'
+            need "Linux x64 launcher AppImage" 'Unrest_*_amd64.AppImage'
+            need "Linux ARM64 launcher AppImage" 'Unrest_*_aarch64.AppImage'
           else
             # Only an "all" release holds anything for Linux.
             stray=$(find . -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*linux*' \) | sort)
@@ -1196,11 +1203,11 @@ jobs:
           set -euo pipefail
           version=$(jq -r .version package.json)
           # macOS: the app archive. Windows: the installer, unless this release
-          # has none. Linux: the AppImage, in an "all" release. Like the
-          # installer, the AppImage is its own update archive.
+          # has none. Linux: the two AppImages, in an "all" release. Like the
+          # installer, an AppImage is its own update archive.
           archives=("$GITHUB_WORKSPACE/packages/Unrest.app.tar.gz")
           if [[ "$PLATFORMS" != "macos" ]]; then archives+=("$GITHUB_WORKSPACE"/packages/*-setup.exe); fi
-          if [[ "$PLATFORMS" == "all" ]]; then archives+=("$GITHUB_WORKSPACE"/packages/Unrest_*_amd64.AppImage); fi
+          if [[ "$PLATFORMS" == "all" ]]; then archives+=("$GITHUB_WORKSPACE"/packages/Unrest_*_amd64.AppImage "$GITHUB_WORKSPACE"/packages/Unrest_*_aarch64.AppImage); fi
           for archive in "${archives[@]}"; do
             if [[ ! -f "$archive" ]]; then
               echo "::error::update archive not found: $archive"; ls -l "$GITHUB_WORKSPACE/packages"; exit 1
@@ -1239,8 +1246,9 @@ jobs:
             win=$(entry windows-x86_64 "$(basename "$p"/*-setup.exe)")
             if [[ "$PLATFORMS" == "all" ]]; then
               linux=$(entry linux-x86_64 "$(basename "$p"/Unrest_*_amd64.AppImage)")
-              jq -n --argjson mac "$mac" --argjson win "$win" --argjson linux "$linux" '[$mac, $win, $linux]' > "$RUNNER_TEMP/artifacts.json"
-              only="--platforms=darwin-aarch64,windows-x86_64,linux-x86_64"
+              arm=$(entry linux-aarch64 "$(basename "$p"/Unrest_*_aarch64.AppImage)")
+              jq -n --argjson mac "$mac" --argjson win "$win" --argjson linux "$linux" --argjson arm "$arm" '[$mac, $win, $linux, $arm]' > "$RUNNER_TEMP/artifacts.json"
+              only="--platforms=darwin-aarch64,windows-x86_64,linux-x86_64,linux-aarch64"
             else
               jq -n --argjson mac "$mac" --argjson win "$win" '[$mac, $win]' > "$RUNNER_TEMP/artifacts.json"
               only="--platforms=darwin-aarch64,windows-x86_64"
@@ -1272,7 +1280,7 @@ jobs:
             else signing="NOT signed by Apple: macOS will warn on first open. Right-click the app and choose Open; on macOS 15 or later, try to open it once, then allow it under System Settings > Privacy & Security > Open Anyway."; fi
           else
             if [[ "$PLATFORMS" == "all" ]]; then
-              platforms="For macOS (Apple Silicon), Windows (x64) and Linux (x64). On Linux, make the AppImage executable (chmod +x) and run it; GameGen is not available on Linux."
+              platforms="For macOS (Apple Silicon), Windows (x64) and Linux (x64 and ARM64). On Linux, make the AppImage executable (chmod +x) and run it; GameGen is not available on Linux."
             else
               platforms="For macOS (Apple Silicon) and Windows (x64)."
             fi
