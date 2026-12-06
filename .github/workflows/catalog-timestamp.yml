@@ -1,0 +1,185 @@
+name: catalog timestamp
+
+# Keeps the launcher's signed, chunked product catalog (CHUNKED-UPDATES.md in
+# trygentic/unrest) readable. Its timestamp.json expires after 7 days, so every
+# three days this re-signs the live one with the timestamp key and uploads it
+# (`chunk_publish timestamp` against the bucket's origin, never the CDN).
+#
+# It FAILS, on purpose, when targets or snapshot expire within 21 days or the
+# root within 60, with the reason in the run's annotations and summary.
+# Targets and snapshot last 90 days and every DamnationX publish renews them;
+# when none is due, run this workflow by hand with `resign` (it needs the
+# release keys). The root needs its offline key: see CHUNKED-UPDATES.md.
+#
+# Until the bucket holds a published catalog it does nothing, and until
+# UNREST_PRODUCT_TUF_ROOT is set the job is skipped.
+#
+# It shares the concurrency group of the DamnationX publish job: two writers
+# at once could point timestamp.json back at an older snapshot.
+#
+# GitHub turns off scheduled workflows in a public repository after 60 days
+# with no commit to it. Then the timestamp expires 7 days later and launchers
+# refuse the catalog (DamnationX can be neither installed nor updated).
+# Re-enable it under Actions > catalog timestamp, and run it once by hand.
+#
+# Settings (names only): variables UNREST_PRODUCT_TUF_ROOT,
+# UNREST_PRODUCTS_SPACES_BUCKET, UNREST_PRODUCTS_SPACES_ENDPOINT; secrets
+# UNREST_TUF_TIMESTAMP_KEY_B64, UNREST_PRODUCTS_SPACES_KEY_ID,
+# UNREST_PRODUCTS_SPACES_SECRET, and for `resign` also
+# UNREST_TUF_TARGETS_KEY_B64 and UNREST_TUF_SNAPSHOT_KEY_B64.
+
+on:
+  schedule:
+    # Days 1, 4, ..., 28 (and 31): never more than 3 days apart.
+    - cron: '23 5 */3 * *'
+  workflow_dispatch:
+    inputs:
+      resign:
+        description: 'Also re-sign targets and snapshot with the release keys (90 more days, same products). For when this job reports they expire soon and no DamnationX publish is due.'
+        required: false
+        type: boolean
+        default: false
+      source_ref:
+        description: 'Ref in trygentic/unrest for the tools: main, a v* tag, or a commit SHA.'
+        required: false
+        type: string
+        default: 'main'
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: trygentic/unrest
+  RUSTFLAGS: --cap-lints allow
+  CARGO_TERM_COLOR: never
+
+jobs:
+  timestamp:
+    name: ${{ inputs.resign && 'Re-sign the catalog' || 'Re-sign the catalog timestamp' }}
+    if: ${{ vars.UNREST_PRODUCT_TUF_ROOT != '' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    concurrency:
+      group: unrest-products-catalog
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCRIPT: unrest-launcher/scripts/release/chunked-catalog.sh
+      RESIGN: ${{ inputs.resign && 'yes' || '' }}
+      UNREST_PRODUCT_TUF_ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+      UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+      UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+    steps:
+      - name: Check the settings and look for a catalog
+        id: live
+        env:
+          REF: ${{ inputs.source_ref || 'main' }}
+          HAS_UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 != '' }}
+          HAS_UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 != '' }}
+          HAS_UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" != "main" && ! "$REF" =~ ^v[0-9] && ! "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::source_ref must be main, a v* tag or a commit SHA"; exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "REPO=$RUNNER_TEMP/catalog" >> "$GITHUB_ENV"
+          needed=(UNREST_TUF_TIMESTAMP_KEY_B64 UNREST_PRODUCTS_SPACES_KEY_ID UNREST_PRODUCTS_SPACES_SECRET)
+          if [[ -n "$RESIGN" ]]; then needed+=(UNREST_TUF_TARGETS_KEY_B64 UNREST_TUF_SNAPSHOT_KEY_B64); fi
+          missing=()
+          for name in "${needed[@]}"; do has="HAS_$name"; [[ "${!has}" == "true" ]] || missing+=("secret $name"); done
+          [[ -n "$UNREST_PRODUCTS_SPACES_BUCKET" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_BUCKET")
+          [[ -n "$UNREST_PRODUCTS_SPACES_ENDPOINT" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_ENDPOINT")
+          if [[ ${#missing[@]} -gt 0 ]]; then echo "::error::The chunked catalog is half configured. Missing: ${missing[*]}"; exit 1; fi
+          if [[ ! "$UNREST_PRODUCTS_SPACES_ENDPOINT" =~ ^https://[a-z0-9.-]+/?$ ]]; then
+            echo "::error::UNREST_PRODUCTS_SPACES_ENDPOINT must look like https://sfo3.digitaloceanspaces.com"; exit 1
+          fi
+          # Spaces answers 403 for a missing object. Asked before building
+          # anything, so an empty bucket costs seconds.
+          host=${UNREST_PRODUCTS_SPACES_ENDPOINT#https://}
+          url="https://$UNREST_PRODUCTS_SPACES_BUCKET.${host%/}/metadata/timestamp.json"
+          code=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$url")
+          case "$code" in
+            200) echo "live=yes" >> "$GITHUB_OUTPUT"; echo "The bucket holds a catalog." ;;
+            403|404) echo "::notice::The bucket holds no published catalog yet; nothing to re-sign." ;;
+            *) echo "::error::$url answered HTTP $code"; exit 1 ;;
+          esac
+
+      - name: Mint a read-only token for the source
+        if: ${{ steps.live.outputs.live == 'yes' }}
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: source
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-contents: read
+
+      - name: Check out the tools
+        if: ${{ steps.live.outputs.live == 'yes' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ steps.source.outputs.token }}
+          ref: ${{ steps.live.outputs.ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            unrest-launcher
+            packages
+
+      - name: Check that this source has the tools
+        if: ${{ steps.live.outputs.live == 'yes' }}
+        run: test -f "$SCRIPT" || { echo "::error::This source has no $SCRIPT. Use a newer source_ref."; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ steps.live.outputs.live == 'yes' }}
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        if: ${{ steps.live.outputs.live == 'yes' }}
+
+      - name: Build chunk_publish
+        if: ${{ steps.live.outputs.live == 'yes' }}
+        working-directory: unrest-launcher/src/products/unrest/native
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          mkdir -p ../../../../dist/unrest
+          echo '<!doctype html><title>placeholder</title>' > ../../../../dist/unrest/index.html
+          cargo build --locked --release --example chunk_publish
+
+      # Re-signs the timestamp that the origin serves now, uploads it, then
+      # checks every role's expiry. Holds only the timestamp key.
+      - name: Re-sign and upload timestamp.json
+        if: ${{ steps.live.outputs.live == 'yes' && env.RESIGN == '' }}
+        env:
+          UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 }}
+          UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+        run: bash "$SCRIPT" timestamp "$REPO"
+
+      # By hand only: targets, snapshot and timestamp again, same products,
+      # later expiries. Pull, re-sign and upload in one step, so the release
+      # keys and the write key are used together only here.
+      - name: Re-sign targets, snapshot and timestamp, and upload them
+        if: ${{ steps.live.outputs.live == 'yes' && env.RESIGN == 'yes' }}
+        env:
+          UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 }}
+          UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 }}
+          UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 }}
+          UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+        run: |
+          set -euo pipefail
+          bash "$SCRIPT" pull "$REPO"
+          bash "$SCRIPT" resign "$REPO"
+          bash "$SCRIPT" upload "$REPO"
+          bash "$SCRIPT" check-expiry
+
+      - name: Remove keys and work files
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP"/tuf-keys.* "$RUNNER_TEMP"/chunked-catalog.* "$RUNNER_TEMP/catalog"
