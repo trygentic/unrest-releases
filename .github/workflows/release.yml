@@ -824,14 +824,15 @@ jobs:
       matrix:
         # The launcher's machines and the launcher's rule: macOS always;
         # Windows unless this is a macOS-only release; Linux (x64 and ARM64)
-        # only for `platforms: all`. Linux builds on Ubuntu 22.04 so the
-        # programs run where glibc is at least 2.35.
+        # only for `platforms: all`. Linux builds on Ubuntu 24.04: the memory
+        # server links a prebuilt ONNX Runtime that needs glibc 2.38 or later,
+        # so the programs run where glibc is at least 2.39.
         include: >-
           ${{ fromJSON(inputs.platforms == 'macos'
           && '[{"runner":"macos-15","target":"aarch64-apple-darwin"}]'
           || inputs.platforms == 'macos-windows'
           && '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
-          || '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},{"runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}]') }}
+          || '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"}]') }}
     runs-on: ${{ matrix.runner }}
     # Three cold release builds (the daemon, the memory server, Awaken), and on
     # the Mac a wait for Apple.
@@ -843,6 +844,10 @@ jobs:
       # "yes" only on the Mac, and only when Apple signing is configured.
       APPLE: ${{ matrix.target == 'aarch64-apple-darwin' && needs.validate.outputs.apple || '' }}
       AWAKEN_VERSION: ${{ needs.validate.outputs.awaken_version }}
+      # sqlite-vec passes signed NEON vectors where unsigned ones are declared;
+      # GCC refuses that on ARM64 Linux unless told to convert. Read by the cc
+      # crate for that target only.
+      CFLAGS_aarch64_unknown_linux_gnu: -flax-vector-conversions
     steps:
       - name: Mint a read-only token for the source
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
