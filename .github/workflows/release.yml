@@ -266,7 +266,7 @@ jobs:
           sparse-checkout: |
             unrest-launcher/scripts/release
             unrest-launcher/src/products/unrest/native
-            agentloop/src/products/gamegen
+            unrest-agent/src/products/gamegen
 
       # The exact commit, for checking reused GameGen packages against it.
       - name: Note the commit
@@ -338,7 +338,7 @@ jobs:
           ref: ${{ inputs.source_ref }}
           persist-credentials: false
           sparse-checkout: |
-            agentloop
+            unrest-agent
             agentloop-memory
             scallop
             packages
@@ -379,22 +379,22 @@ jobs:
           echo "RUSTFLAGS=$RUSTFLAGS --remap-path-prefix=$home=~ --remap-path-prefix=$cargo=~/.cargo --remap-path-prefix=$work=/src" >> "$GITHUB_ENV"
 
       - name: Install locked dependencies
-        working-directory: agentloop
+        working-directory: unrest-agent
         run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Build the daemon and the memory helper
-        working-directory: agentloop
+        working-directory: unrest-agent
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: |
-          cargo build --locked --release --manifest-path crates/Cargo.toml -p agentloop-daemon
+          cargo build --locked --release --manifest-path crates/Cargo.toml -p unrest-agent-daemon
           cargo build --locked --release --manifest-path ../agentloop-memory/Cargo.toml -p am-server --bin agentloop-memory
-          mkdir -p "build-extras/agentloop-daemon/${{ matrix.key }}" "build-extras/agentloop-memory/${{ matrix.key }}"
-          cp "crates/target/release/agentloop-daemon${{ matrix.exe }}" "build-extras/agentloop-daemon/${{ matrix.key }}/"
+          mkdir -p "build-extras/unrest-agent-daemon/${{ matrix.key }}" "build-extras/agentloop-memory/${{ matrix.key }}"
+          cp "crates/target/release/unrest-agent-daemon${{ matrix.exe }}" "build-extras/unrest-agent-daemon/${{ matrix.key }}/"
           cp "../agentloop-memory/target/release/agentloop-memory${{ matrix.exe }}" "build-extras/agentloop-memory/${{ matrix.key }}/"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp crates/target/release/runtime_owner_lease.exe "build-extras/agentloop-daemon/${{ matrix.key }}/"
+            cp crates/target/release/runtime_owner_lease.exe "build-extras/unrest-agent-daemon/${{ matrix.key }}/"
           fi
 
       # WINDOWS CODE SIGNING: NOT DONE YET. GameGen.exe and the launcher's
@@ -407,7 +407,7 @@ jobs:
       # The packager refuses a tree with uncommitted changes, so the package
       # is always exactly the checked-out commit.
       - name: Package GameGen
-        working-directory: agentloop
+        working-directory: unrest-agent
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
@@ -634,7 +634,7 @@ jobs:
           ref: ${{ needs.gamegen-prebuilt.outputs.sha || inputs.source_ref }}
           path: source
           persist-credentials: false
-          sparse-checkout: agentloop/scripts
+          sparse-checkout: unrest-agent/scripts
 
       - name: Fetch the unsigned package
         uses: actions/download-artifact@v5
@@ -684,7 +684,7 @@ jobs:
       - name: Re-archive the signed app
         run: |
           set -euo pipefail
-          node source/agentloop/scripts/reseal-gamegen-package.mjs --receipt="$RECEIPT" --product="$PRODUCT" --output="$RUNNER_TEMP/signed"
+          node source/unrest-agent/scripts/reseal-gamegen-package.mjs --receipt="$RECEIPT" --product="$PRODUCT" --output="$RUNNER_TEMP/signed"
           mkdir "$RUNNER_TEMP/recheck"
           tar -xzf "$RUNNER_TEMP/signed/$(basename "$PRODUCT").tar.gz" -C "$RUNNER_TEMP/recheck"
           bash "$SIGN" verify "$RUNNER_TEMP/recheck/$(basename "$PRODUCT")/GameGen.app"
@@ -736,9 +736,9 @@ jobs:
           sparse-checkout: |
             unrest-launcher
             packages
-            agentloop/scripts
+            unrest-agent/scripts
             # The launcher's release tests read GameGen's version file.
-            agentloop/src/products/gamegen
+            unrest-agent/src/products/gamegen
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -855,13 +855,13 @@ jobs:
           ref: ${{ needs.gamegen-prebuilt.outputs.sha || inputs.source_ref }}
           persist-credentials: false
           # `packages` holds the shared UI packages the launcher depends on.
-          # One launcher release check imports a helper from agentloop/scripts.
+          # One launcher release check imports a helper from unrest-agent/scripts.
           sparse-checkout: |
             unrest-launcher
             packages
-            agentloop/scripts
+            unrest-agent/scripts
             # The launcher's release tests read GameGen's version file.
-            agentloop/src/products/gamegen
+            unrest-agent/src/products/gamegen
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -1105,9 +1105,9 @@ jobs:
           sparse-checkout: |
             unrest-launcher
             packages
-            agentloop/scripts
+            unrest-agent/scripts
             # The launcher's release tests read GameGen's version file.
-            agentloop/src/products/gamegen
+            unrest-agent/src/products/gamegen
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: ${{ env.SIGN_UPDATES == 'yes' }}
