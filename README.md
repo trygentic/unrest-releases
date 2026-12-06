@@ -9,6 +9,7 @@ These are beta builds:
 
 - **macOS (Apple Silicon):** check the release notes for Apple signing and notarization status. Signed and notarized releases open with a double-click.
 - **Windows (x64):** SmartScreen may warn about an unrecognized app; choose **More info**, then **Run anyway**.
+- **Linux (x64):** the launcher is an AppImage, in releases that include it. Make it executable (`chmod +x Unrest_*_amd64.AppImage`), then run it. GameGen is not available on Linux.
 
 This repository holds release packages and the workflow that builds them. The source lives elsewhere.
 
