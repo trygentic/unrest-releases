@@ -7,6 +7,13 @@ name: release
 # (x64 and ARM64, an AppImage each); GameGen for macOS and Windows only. `platforms` narrows
 # that.
 #
+# Awaken is optional (`awaken_release`). When that input names a release tag in
+# trygentic/awaken, Awaken is built for macOS (Apple Silicon), Windows (x64)
+# and Linux (x64 and ARM64), narrowed by `platforms` like the launcher, and a
+# tagged run lists it in the launcher's product list with download links to
+# that release. This workflow cannot write to trygentic/awaken: it leaves the
+# files in the `awaken-release` artifact and a person uploads them (README).
+#
 # GameGen is the slow part. It can be built here, or on our own machines by
 # "Release (self-hosted)" in trygentic/unrest and handed over with
 # `gamegen_run_id`. Either way the launcher is built here and all signing
@@ -56,7 +63,12 @@ name: release
 #                     alongside the build, so bad settings stop the run early)
 #   gamegen           build GameGen (or gamegen-prebuilt / gamegen-reuse: fetch it)
 #   gamegen-apple     Apple-sign GameGen.app, notarize, staple, re-archive
-#   catalog           hash and sign the FINAL GameGen archives; write the product list
+#   awaken            (with awaken_release) build Awaken; on the Mac, sign
+#                     Awaken.app, notarize, staple; only then package it
+#   catalog           hash and sign the FINAL GameGen and Awaken archives; write
+#                     the product list
+#   awaken-bundle     (with awaken_release) the Awaken archives, signatures and
+#                     checksums as one artifact, for upload to trygentic/awaken
 #   launcher          compile that list in; build; Apple-sign Unrest.app,
 #                     notarize, staple; only then make the ZIP and update archive
 #   draft-release     sign the FINAL launcher update archives; latest.json; draft
@@ -98,6 +110,11 @@ on:
         required: false
         type: boolean
         default: false
+      awaken_release:
+        description: 'Optional. The release tag in trygentic/awaken that will hold this run''s Awaken archives (e.g. v0.1.0-beta.1). Must be v<Awaken version at source_ref>. Awaken is then built and packaged, and a tagged run lists it for the launcher. Its files are uploaded to trygentic/awaken by hand afterwards. Leave empty for no Awaken.'
+        required: false
+        type: string
+        default: ''
       damnationx_release:
         description: 'Optional. A DamnationX release tag in trygentic/damnationx (e.g. v1.6.0-beta.13) to publish to the chunked product catalog in this run. LIVE at once, not part of the draft. Leave empty for none.'
         required: false
@@ -123,6 +140,9 @@ concurrency:
 
 env:
   SOURCE_REPO: trygentic/unrest
+  # Where the Awaken archives are released. This workflow only names it in
+  # download links; it has no token for it.
+  AWAKEN_REPO: trygentic/awaken
   # Do not echo private source in public logs through warnings.
   RUSTFLAGS: --cap-lints allow
   CARGO_TERM_COLOR: never
@@ -137,6 +157,7 @@ jobs:
       source_sha: ${{ steps.sha.outputs.sha }}
       launcher_version: ${{ steps.check.outputs.launcher_version }}
       gamegen_version: ${{ steps.check.outputs.gamegen_version }}
+      awaken_version: ${{ steps.awaken.outputs.version }}
     steps:
       # An arbitrary branch would run its build scripts with the source token
       # in scope, so only main, release tags and exact commits are accepted.
@@ -147,7 +168,11 @@ jobs:
           RUN: ${{ inputs.gamegen_run_id }}
           REUSE: ${{ inputs.reuse_gamegen_from_run }}
           PLATFORMS: ${{ inputs.platforms }}
+          AWAKEN: ${{ inputs.awaken_release }}
         run: |
+          if [[ -n "$AWAKEN" && ! "$AWAKEN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::awaken_release must look like v1.2.3 or v1.2.3-beta.1"; exit 1
+          fi
           if [[ -n "$REUSE" && ! "$REUSE" =~ ^[0-9]+$ ]]; then
             echo "::error::reuse_gamegen_from_run must be a number"; exit 1
           fi
@@ -276,6 +301,8 @@ jobs:
             unrest-launcher/scripts/release
             unrest-launcher/src/products/unrest/native
             unrest-agent/src/products/gamegen
+            # For the Awaken check: this also brings awaken/Cargo.toml.
+            awaken/packaging
 
       # The exact commit, for checking reused GameGen packages against it.
       - name: Note the commit
@@ -317,6 +344,58 @@ jobs:
           node "$script" --tag="$TAG" --releases="$RUNNER_TEMP/releases.json" | tee "$RUNNER_TEMP/check.txt" || status=$?
           grep -E '^(launcher|gamegen)_version=[0-9A-Za-z.-]+$' "$RUNNER_TEMP/check.txt" >> "$GITHUB_OUTPUT" || true
           exit "$status"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: ${{ inputs.awaken_release != '' }}
+        with:
+          bun-version: 1.3.10
+
+      # Awaken's checks, before hours of building:
+      #   - the source can build and package Awaken at all
+      #   - awaken_release is v<Awaken version> (the workspace version in
+      #     awaken/Cargo.toml, which the build names its packages after)
+      #   - trygentic/awaken has no published release with that tag: published
+      #     bytes are never replaced, and a new build would not match them
+      #   - when this run will list Awaken, the source's own product list rule
+      #     accepts a download link to trygentic/awaken
+      - name: Check the Awaken release
+        id: awaken
+        if: ${{ inputs.awaken_release != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWAKEN: ${{ inputs.awaken_release }}
+          LISTED: ${{ inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          for file in awaken/Cargo.toml awaken/packaging/build.sh awaken/packaging/build.ps1 \
+            unrest-launcher/scripts/release/package-awaken.ts unrest-launcher/scripts/release/create-gamegen-test-catalog.ts; do
+            test -f "$file" || { echo "::error::This source cannot build an Awaken package ($file is missing). Build a newer commit."; exit 1; }
+          done
+          if ! grep -q "awaken-package" unrest-launcher/scripts/release/package-awaken.ts || ! grep -q "awaken:" unrest-launcher/scripts/release/create-gamegen-test-catalog.ts; then
+            echo "::error::This source cannot list Awaken for the launcher (scripts/release/create-gamegen-test-catalog.ts does not know it). Build a newer commit."; exit 1
+          fi
+          # The same line the build reads when it names its packages.
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' awaken/Cargo.toml | head -1)
+          if [[ "v$version" != "$AWAKEN" ]]; then
+            echo "::error::awaken_release is $AWAKEN, but Awaken at this source is version ${version:-unknown} (awaken/Cargo.toml). Use v$version, or bump the version in the source first."; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Only a published release answers here; a draft does not.
+          if gh api "repos/$AWAKEN_REPO/releases/tags/$AWAKEN" --jq .tag_name >/dev/null 2>&1; then
+            echo "::error::Release $AWAKEN is already published in $AWAKEN_REPO. A published release is never replaced, and a new build would not match its files. Bump the Awaken version and use a new tag."; exit 1
+          fi
+          if [[ "$LISTED" == "true" ]]; then
+            printf 'import { releaseURL } from %s\nprocess.exit(releaseURL(process.env.URL ?? "") ? 0 : 1)\n' \
+              "\"$GITHUB_WORKSPACE/unrest-launcher/scripts/release/config.ts\"" > "$RUNNER_TEMP/awaken-url.ts"
+            url="https://github.com/$AWAKEN_REPO/releases/download/$AWAKEN/Awaken-$version-macos-aarch64.tar.gz"
+            if ! URL="$url" bun "$RUNNER_TEMP/awaken-url.ts"; then
+              echo "::error::This source's product list accepts no download link to $AWAKEN_REPO (releaseURL in unrest-launcher/scripts/release/config.ts refuses $url), so Awaken could not be listed and a launcher built from it would not download it. Build a commit that accepts it, or run without awaken_release."; exit 1
+            fi
+            echo "Awaken $version will be built for platforms=$PLATFORMS and listed for the launcher, with downloads from $AWAKEN_REPO release $AWAKEN."
+          else
+            echo "::notice::Awaken $version will be built and packaged, but not signed or listed: that needs a tag and UNREST_PRODUCT_PUBLIC_KEY. Its packages stay in this run's artifacts."
+          fi
 
   gamegen:
     needs: validate
@@ -721,18 +800,419 @@ jobs:
         if: ${{ always() }}
         run: bash "$SIGN" cleanup
 
-  catalog:
-    name: Sign GameGen and list it for the launcher
-    # After gamegen-apple: these hashes and signatures must be of the archives
-    # as they ship. If Apple signing was wanted and failed, this does not run.
-    needs: [apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple]
-    # Signed product lists only make sense for a real, tagged release.
-    if: ${{ always() && inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
+  # Awaken, when `awaken_release` is given: the app, the daemon it talks to,
+  # the memory server and the DamnationX companion programs, built by the
+  # source's own packaging scripts (awaken/packaging/build.sh, and build.ps1 on
+  # Windows), each target on its own kind of machine. `platforms` narrows the
+  # targets as it does for the launcher.
+  #
+  # On the Mac the order is the one at the top of this file: build with no
+  # certificate present, then sign with the Developer ID, notarize, staple, zip
+  # again, and only then make the launcher's archive, whose hash and signature
+  # `catalog` takes. Without Apple signing the app stays signed ad hoc, as the
+  # build script leaves it.
+  #
+  # The macOS and Linux legs also turn their package into the launcher's product
+  # archive and receipt (package-awaken.ts in the source). The Windows leg hands
+  # its package to `awaken-windows-package`, which does that on Linux.
+  awaken:
+    needs: [validate, apple-preflight]
+    if: ${{ always() && inputs.awaken_release != '' && needs.validate.result == 'success' && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
+    name: Awaken ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The launcher's machines and the launcher's rule: macOS always;
+        # Windows unless this is a macOS-only release; Linux (x64 and ARM64)
+        # only for `platforms: all`. Linux builds on Ubuntu 22.04 so the
+        # programs run where glibc is at least 2.35.
+        include: >-
+          ${{ fromJSON(inputs.platforms == 'macos'
+          && '[{"runner":"macos-15","target":"aarch64-apple-darwin"}]'
+          || inputs.platforms == 'macos-windows'
+          && '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
+          || '[{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},{"runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}]') }}
+    runs-on: ${{ matrix.runner }}
+    # Three cold release builds (the daemon, the memory server, Awaken), and on
+    # the Mac a wait for Apple.
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      # "yes" only on the Mac, and only when Apple signing is configured.
+      APPLE: ${{ matrix.target == 'aarch64-apple-darwin' && needs.validate.outputs.apple || '' }}
+      AWAKEN_VERSION: ${{ needs.validate.outputs.awaken_version }}
+    steps:
+      - name: Mint a read-only token for the source
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: source
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-contents: read
+
+      # The commit `validate` read the Awaken version from. `unrest-launcher`
+      # and `packages` are for the packaging step; the rest is the build.
+      - name: Check out the source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ steps.source.outputs.token }}
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            awaken
+            unrest-agent
+            agentloop-memory
+            scallop
+            unrest-launcher
+            packages
+
+      # Where the build scripts leave their output, by target. The names are
+      # theirs (awaken/packaging/build.sh, build.ps1). None of these variables
+      # is one the build scripts read: they take TARGET, DAEMON_BIN, AWAKEN_BIN
+      # and others from the environment, so those names are not used here.
+      - name: Name the build's output
+        run: |
+          set -euo pipefail
+          v="$AWAKEN_VERSION"
+          [[ -n "$v" ]] || { echo "::error::no Awaken version from validate"; exit 1; }
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin)
+              package="Awaken-$v-macos-arm64.zip"
+              daemon="Awaken.app/Contents/Resources/agentloop-daemon"; awaken="Awaken.app/Contents/MacOS/awaken" ;;
+            x86_64-pc-windows-msvc)
+              package="awaken-$v-windows-x86_64.zip"
+              daemon="awaken-$v-windows-x86_64/agentloop-daemon.exe"; awaken="awaken-$v-windows-x86_64/awaken.exe" ;;
+            x86_64-unknown-linux-gnu)
+              package="awaken-$v-linux-x86_64.tar.gz"
+              daemon="awaken-$v-linux-x86_64/agentloop-daemon"; awaken="awaken-$v-linux-x86_64/awaken" ;;
+            aarch64-unknown-linux-gnu)
+              package="awaken-$v-linux-aarch64.tar.gz"
+              daemon="awaken-$v-linux-aarch64/agentloop-daemon"; awaken="awaken-$v-linux-aarch64/awaken" ;;
+            *) echo "::error::unknown target"; exit 1 ;;
+          esac
+          # The build scripts find the memory server's source through a link in
+          # the daemon's folder. A Windows checkout does not make links, and
+          # the scripts would then leave the memory server out without failing,
+          # so its folder is named outright on every machine.
+          test -f agentloop-memory/Cargo.toml
+          memory="$GITHUB_WORKSPACE/agentloop-memory"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then memory=$(cygpath -w "$memory"); fi
+          {
+            echo "AWAKEN_PACKAGE=awaken/dist/$package"
+            echo "STAGED_DAEMON=awaken/dist/$daemon"
+            echo "STAGED_AWAKEN=awaken/dist/$awaken"
+            echo "AGENTLOOP_MEMORY_DIR=$memory"
+            # Used by the Apple signing steps further down.
+            echo "SIGN=$GITHUB_WORKSPACE/release-tools/.github/scripts/apple-sign.sh"
+          } >> "$GITHUB_ENV"
+
+      # Not on Windows: that leg does not run the packager.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: runner.os != 'Windows'
+        with:
+          bun-version: 1.3.10
+      # The toolchain the GameGen job builds the same daemon with.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+          targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+
+      # UNVERIFIED LIST: no Linux build of Awaken or the daemon has run on one
+      # of GitHub's machines yet. These are the window, input and TLS libraries
+      # the app's and the daemon's dependencies name, plus libclang for the
+      # daemon's generated bindings. If a build stops on a missing library or
+      # header, add its package here.
+      - name: Install the Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config ca-certificates curl git unzip libclang-dev \
+            libssl-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libdbus-1-dev libxdo-dev
+          ldd --version | sed -n 1p
+
+      # As in the GameGen job: v8's build script needs Cargo's home on the same
+      # drive as the build.
+      - name: Windows build settings
+        if: runner.os == 'Windows'
+        run: |
+          echo "CARGO_HOME=$(cygpath -w "$RUNNER_TEMP/cargo-home")" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+
+      # Compiled code records the full path of every source file. Rewrite the
+      # machine-specific parts so no user name or folder layout ships.
+      - name: Hide build-machine paths
+        run: |
+          home="$HOME"; work="$GITHUB_WORKSPACE"; cargo="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            home=$(cygpath -w "$home"); work=$(cygpath -w "$work"); cargo=$(cygpath -w "$cargo")
+          fi
+          echo "RUSTFLAGS=$RUSTFLAGS --remap-path-prefix=$home=~ --remap-path-prefix=$cargo=~/.cargo --remap-path-prefix=$work=/src" >> "$GITHUB_ENV"
+
+      # The scripts build the daemon with its built-in templates inside the
+      # binary, the memory server, Awaken and the companion programs, lay them
+      # out and archive them. They download ONNX Runtime while building. On
+      # the Mac this pass signs ad hoc; no certificate is present yet.
+      - name: Build Awaken
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            pwsh -NoProfile -File awaken/packaging/build.ps1
+          else
+            bash awaken/packaging/build.sh --no-dmg
+          fi
+          if [[ ! -f "$AWAKEN_PACKAGE" ]]; then
+            echo "::error::the build did not write $AWAKEN_PACKAGE"; ls -l awaken/dist; exit 1
+          fi
+
+      # Two checks of the programs as staged, on the machine they are for.
+      # The daemon's own probe must exit 0 and say its templates come from
+      # inside the binary. It runs on a copy in an empty folder outside the
+      # checkout, because templates on disk nearby would be used first and hide
+      # a daemon that has none inside. Then `awaken --version` must print the
+      # version this release names.
+      - name: Check the staged programs
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/awaken-probe"
+          mkdir "$probe"
+          cp "$STAGED_DAEMON" "$probe/"
+          status=0
+          report=$(cd "$probe" && env -u AGENTLOOP_TEMPLATES_DIR -u UNREST_AGENT_TEMPLATES_DIR \
+            "./$(basename "$STAGED_DAEMON")" --embedded-templates-check 2> "$probe/stderr.txt") || status=$?
+          if [[ "$status" != "0" ]] || ! grep -Fq '"treeSource":"embedded"' <<<"$report"; then
+            echo "::error::the staged daemon does not carry its built-in templates (--embedded-templates-check: exit $status)"
+            echo "$report"; tail -n 20 "$probe/stderr.txt" || true
+            exit 1
+          fi
+          echo "The staged daemon carries its built-in templates."
+          printed=$("$STAGED_AWAKEN" --version | tr -d '\r')
+          if [[ "$printed" != "awaken $AWAKEN_VERSION" ]]; then
+            echo "::error::awaken --version printed \"$printed\", expected \"awaken $AWAKEN_VERSION\""; exit 1
+          fi
+          echo "$printed"
+
+      # ---- Apple signing (macOS only, when the five settings exist) ----
+      # After the source checkout (which cleans the folder), in a folder of its
+      # own; the build never looks there.
+      - name: Check out the signing script
+        if: ${{ env.APPLE == 'yes' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          path: release-tools
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      # The only step that holds the certificate. Everything is compiled by now.
+      - name: Import the Developer ID certificate
+        if: ${{ env.APPLE == 'yes' }}
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: bash "$SIGN" import-cert
+
+      # The build script signs Awaken.app itself: each program inside on its
+      # own, with the hardened runtime and a secure timestamp, the daemon with
+      # its entitlements, then the app. Run again with both builds skipped, it
+      # lays out the same compiled programs and signs them with the identity
+      # the import step found. It compiles nothing in this pass.
+      - name: Sign Awaken.app
+        if: ${{ env.APPLE == 'yes' }}
+        run: |
+          set -euo pipefail
+          CODESIGN_IDENTITY="$APPLE_SIGN_IDENTITY" bash awaken/packaging/build.sh --skip-daemon-build --skip-awaken-build --no-dmg
+
+      # Fails the job, with Apple's log, if Apple says no.
+      - name: Notarize and staple
+        if: ${{ env.APPLE == 'yes' }}
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: bash "$SIGN" notarize awaken/dist/Awaken.app
+
+      - name: Verify the signed app
+        if: ${{ env.APPLE == 'yes' }}
+        run: bash "$SIGN" verify awaken/dist/Awaken.app
+
+      # The ZIP the build made holds the app as it was before the ticket was
+      # stapled. Make it again from the stapled app, then unpack it and check
+      # that what the packager will read still passes every check.
+      - name: Re-archive the signed app
+        if: ${{ env.APPLE == 'yes' }}
+        run: |
+          set -euo pipefail
+          zip="$GITHUB_WORKSPACE/$AWAKEN_PACKAGE"
+          rm -f "$zip"
+          (cd awaken/dist && /usr/bin/ditto -c -k --keepParent Awaken.app "$zip")
+          mkdir "$RUNNER_TEMP/recheck"
+          /usr/bin/ditto -x -k "$zip" "$RUNNER_TEMP/recheck"
+          bash "$SIGN" verify "$RUNNER_TEMP/recheck/Awaken.app"
+
+      - name: Delete the keychain
+        if: ${{ always() && env.APPLE == 'yes' }}
+        run: bash "$SIGN" cleanup
+
+      # WINDOWS CODE SIGNING: NOT DONE YET (see the note in the GameGen job).
+      # When a certificate exists, sign the programs in the Windows package
+      # here, before it is uploaded.
+
+      # The launcher's product archive and its receipt, from the package as it
+      # ships. The packager checks the version, the platform of every program,
+      # the licenses, that nothing proprietary sits in the package as a loose
+      # file and, on the Mac, the code signature of the app in the new archive.
+      # The receipt must also say that the memory server is inside, that Awaken
+      # declares it uses its installation read-only (the product list refuses
+      # it otherwise) and, when Apple signing is on, that the app carries the
+      # Developer ID signature.
+      - name: Package Awaken for the launcher
+        if: runner.os != 'Windows'
+        working-directory: unrest-launcher
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile --ignore-scripts
+          bun scripts/release/package-awaken.ts --archive="$GITHUB_WORKSPACE/$AWAKEN_PACKAGE" --output="$RUNNER_TEMP/awaken"
+          receipt="$RUNNER_TEMP/awaken/awaken-package-${{ matrix.target }}.json"
+          if ! jq -e --arg version "$AWAKEN_VERSION" --arg target "${{ matrix.target }}" \
+            '.productId == "awaken" and .version == $version and .target == $target and .bundled.memory == true
+             and .verification.noLooseRuntimeFiles == true and .verification.generationRelativeResources == true' "$receipt" >/dev/null; then
+            echo "::error::the Awaken receipt for ${{ matrix.target }} is not one this release can list"
+            jq '{productId, version, target, memory: .bundled.memory, verification}' "$receipt"; exit 1
+          fi
+          if [[ "$APPLE" == "yes" && "$(jq -r .verification.macosSigning "$receipt")" != "developer-id" ]]; then
+            echo "::error::Apple signing is on, but the packaged Awaken.app is signed $(jq -r .verification.macosSigning "$receipt")"; exit 1
+          fi
+          ls -l "$RUNNER_TEMP/awaken"
+
+      - name: Keep the package
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: awaken-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/awaken/*.tar.gz
+            ${{ runner.temp }}/awaken/awaken-package-*.json
+          if-no-files-found: error
+          retention-days: 14
+
+      # Windows: the package as built. `awaken-windows-package` makes the
+      # launcher's archive from it.
+      - name: Keep the Windows package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: unpackaged-awaken-${{ matrix.target }}
+          path: awaken/dist/awaken-*-windows-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  # The launcher's product archive and receipt for the Windows Awaken package.
+  # On Linux, not on the Windows machine that built it: the packager works
+  # with tar and unzip as a Linux or macOS machine has them, and it reads the
+  # Windows programs from their bytes, so it needs no Windows. (Only a macOS
+  # package must be packaged on its own kind of machine.) Its output takes the
+  # name the other targets use, awaken-<target>.
+  awaken-windows-package:
+    name: Package Awaken for Windows
+    needs: [validate, awaken]
+    if: ${{ always() && inputs.platforms != 'macos' && needs.awaken.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
+    env:
+      AWAKEN_VERSION: ${{ needs.validate.outputs.awaken_version }}
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Mint a read-only token for the source
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: source
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-contents: read
+
+      - name: Check out the release tooling
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ steps.source.outputs.token }}
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            unrest-launcher
+            packages
+            unrest-agent/scripts
+            unrest-agent/src/products/gamegen
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.10
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: unpackaged-awaken-${{ env.WINDOWS_TARGET }}
+          path: ${{ runner.temp }}/unpackaged
+
+      # The same receipt checks as the other targets.
+      - name: Package Awaken for the launcher
+        working-directory: unrest-launcher
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/unpackaged/awaken-$AWAKEN_VERSION-windows-x86_64.zip"
+          if [[ ! -f "$package" ]]; then echo "::error::the Windows build left no $(basename "$package")"; ls -l "$RUNNER_TEMP/unpackaged"; exit 1; fi
+          bun install --frozen-lockfile --ignore-scripts
+          bun scripts/release/package-awaken.ts --archive="$package" --output="$RUNNER_TEMP/awaken"
+          receipt="$RUNNER_TEMP/awaken/awaken-package-$WINDOWS_TARGET.json"
+          if ! jq -e --arg version "$AWAKEN_VERSION" --arg target "$WINDOWS_TARGET" \
+            '.productId == "awaken" and .version == $version and .target == $target and .bundled.memory == true
+             and .verification.noLooseRuntimeFiles == true and .verification.generationRelativeResources == true' "$receipt" >/dev/null; then
+            echo "::error::the Awaken receipt for $WINDOWS_TARGET is not one this release can list"
+            jq '{productId, version, target, memory: .bundled.memory, verification}' "$receipt"; exit 1
+          fi
+          ls -l "$RUNNER_TEMP/awaken"
+
+      - name: Keep the package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: awaken-${{ env.WINDOWS_TARGET }}
+          path: |
+            ${{ runner.temp }}/awaken/*.tar.gz
+            ${{ runner.temp }}/awaken/awaken-package-*.json
+          if-no-files-found: error
+          retention-days: 14
+
+  catalog:
+    name: Sign GameGen and list it for the launcher
+    # After gamegen-apple: these hashes and signatures must be of the archives
+    # as they ship. If Apple signing was wanted and failed, this does not run.
+    # After awaken, when this run builds it: its archives are signed and listed
+    # here too. An Awaken build that failed stops the product list.
+    needs: [apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple, awaken, awaken-windows-package]
+    # Signed product lists only make sense for a real, tagged release.
+    if: ${{ always() && inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # "yes" when this run built Awaken.
+      AWAKEN: ${{ needs.awaken.result == 'success' && 'yes' || '' }}
     steps:
       - name: Mint a read-only token for the source
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
@@ -777,42 +1257,85 @@ jobs:
           path: ${{ runner.temp }}/gamegen
           merge-multiple: true
 
+      # The Awaken packages, one artifact per target (awaken-<target>). A
+      # target name holds hyphens, so this pattern takes those and not the
+      # other artifacts whose names start with "awaken-".
+      - uses: actions/download-artifact@v5
+        if: ${{ env.AWAKEN == 'yes' }}
+        with:
+          pattern: awaken-*-*
+          path: ${{ runner.temp }}/awaken
+          merge-multiple: true
+
       # The only step that holds the product key. The signer prints key
       # material, so its output is discarded.
-      - name: Sign the GameGen archives
+      - name: Sign the GameGen and Awaken archives
         working-directory: unrest-launcher
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UNREST_PRODUCT_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UNREST_PRODUCT_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for archive in "$RUNNER_TEMP"/gamegen/*.tar.gz; do
+          archives=("$RUNNER_TEMP"/gamegen/*.tar.gz)
+          if [[ "$AWAKEN" == "yes" ]]; then archives+=("$RUNNER_TEMP"/awaken/*.tar.gz); fi
+          for archive in "${archives[@]}"; do
             node scripts/tauri-toolchain/node_modules/@tauri-apps/cli/tauri.js signer sign "$archive" >/dev/null 2>&1 \
               || { echo "::error::could not sign $(basename "$archive")"; exit 1; }
             test -s "$archive.sig"
           done
 
       # Each entry is built from the package's own receipt and its exact bytes.
+      # A receipt names its archive by the path on the machine that made it;
+      # that is rewritten to where the archive is here. GameGen's download
+      # links point at this release, Awaken's at its release in trygentic/awaken.
       - name: Build the product list
         working-directory: unrest-launcher
         env:
           TAG: ${{ inputs.tag }}
+          AWAKEN_RELEASE: ${{ inputs.awaken_release }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/gamegen"
           echo '[]' > "$RUNNER_TEMP/input.json"
-          for receipt in "$dir"/gamegen-package-*.json; do
+          add() { # the folder holding the receipt and its archive, the receipt, the release's download URL
+            local dir="$1" receipt="$2" base="$3" name
             name=$(jq -r '.archive | split("/") | last | split("\\") | last' "$receipt")
             jq --arg archive "$dir/$name" '.archive = $archive' "$receipt" > "$receipt.local"
             jq --arg receipt "$receipt.local" --arg sig "$dir/$name.sig" \
-               --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name" \
+               --arg url "$base/$name" \
                '. + [{receipt: $receipt, signatureFile: $sig, url: $url, generationRelativeResourcesVerified: true}]' \
                "$RUNNER_TEMP/input.json" > "$RUNNER_TEMP/input.next" && mv "$RUNNER_TEMP/input.next" "$RUNNER_TEMP/input.json"
+          }
+          dir="$RUNNER_TEMP/gamegen"
+          for receipt in "$dir"/gamegen-package-*.json; do
+            add "$dir" "$receipt" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
           done
+          if [[ "$AWAKEN" == "yes" ]]; then
+            awaken="$RUNNER_TEMP/awaken"
+            # One Awaken package per platform of this release, each of the
+            # version the Awaken release tag names.
+            case "$PLATFORMS" in macos) expected=1 ;; macos-windows) expected=2 ;; *) expected=4 ;; esac
+            found=$(find "$awaken" -maxdepth 1 -type f -name 'awaken-package-*.json' | wc -l | tr -d ' ')
+            if [[ "$found" != "$expected" ]]; then
+              echo "::error::platforms=$PLATFORMS ships $expected Awaken packages, found $found"; ls -l "$awaken"; exit 1
+            fi
+            for receipt in "$awaken"/awaken-package-*.json; do
+              if [[ "$(jq -r .version "$receipt")" != "${AWAKEN_RELEASE#v}" ]]; then
+                echo "::error::$(basename "$receipt") is Awaken $(jq -r .version "$receipt"), but awaken_release is $AWAKEN_RELEASE"; exit 1
+              fi
+              add "$awaken" "$receipt" "https://github.com/$AWAKEN_REPO/releases/download/$AWAKEN_RELEASE"
+            done
+          fi
           bun scripts/release/create-gamegen-test-catalog.ts "$RUNNER_TEMP/input.json" "$RUNNER_TEMP/products-v1.json"
           bun scripts/release/validate-product-catalog.ts "$RUNNER_TEMP/products-v1.json"
           mkdir "$RUNNER_TEMP/catalog"
           cp "$RUNNER_TEMP/products-v1.json" "$dir"/*.sig "$RUNNER_TEMP/catalog/"
+          # Awaken's signatures go with its archives to trygentic/awaken, not
+          # into this release, so they are kept apart.
+          if [[ "$AWAKEN" == "yes" ]]; then
+            mkdir "$RUNNER_TEMP/awaken-signatures"
+            cp "$awaken"/*.sig "$RUNNER_TEMP/awaken-signatures/"
+          fi
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -821,10 +1344,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ env.AWAKEN == 'yes' }}
+        with:
+          name: awaken-signatures
+          path: ${{ runner.temp }}/awaken-signatures/
+          if-no-files-found: error
+          retention-days: 14
+
   launcher:
     # Runs after the product list when there is one, and without it otherwise.
-    needs: [validate, apple-preflight, catalog, gamegen-prebuilt, gamegen-reuse, gamegen-apple]
-    if: ${{ always() && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
+    # The list is skipped, not failed, when an Awaken build fails, so Awaken is
+    # named here too: no launcher is built without the Awaken this run was
+    # asked to list.
+    needs: [validate, apple-preflight, catalog, gamegen-prebuilt, gamegen-reuse, gamegen-apple, awaken, awaken-windows-package]
+    if: ${{ always() && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     name: Launcher ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -1071,9 +1605,10 @@ jobs:
 
   draft-release:
     name: Draft release
-    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple, launcher, catalog]
+    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple, launcher, catalog, awaken, awaken-windows-package]
     # A failed Apple signing stops the release: nothing ships unsigned by accident.
-    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && needs.launcher.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
+    # So does a failed Awaken build, when this run was asked for Awaken.
+    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && needs.launcher.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1089,12 +1624,30 @@ jobs:
       # "macos": the release holds nothing for Windows or Linux, and no step may
       # expect it. "macos-windows": nothing for Linux. "all": the Linux launcher too.
       PLATFORMS: ${{ inputs.platforms }}
+      # Set when the launcher of this release lists Awaken.
+      AWAKEN_RELEASE: ${{ needs.awaken.result == 'success' && needs.catalog.result == 'success' && inputs.awaken_release || '' }}
     steps:
-      - name: Collect the packages
+      # By name, into one folder: GameGen, the launcher and the product list
+      # are what this release holds. Awaken's archives and signatures are left
+      # out; they are released in trygentic/awaken (see `awaken-bundle`).
+      - name: Collect the GameGen packages
         uses: actions/download-artifact@v5
         with:
+          pattern: gamegen-*
           path: packages
           merge-multiple: true
+      - name: Collect the launcher packages
+        uses: actions/download-artifact@v5
+        with:
+          pattern: launcher-*
+          path: packages
+          merge-multiple: true
+      - name: Collect the product list
+        if: ${{ needs.catalog.result == 'success' }}
+        uses: actions/download-artifact@v5
+        with:
+          name: catalog
+          path: packages
 
       # The launcher packages arrive in subfolders (macos/, nsis/, appimage/): an artifact
       # made from several paths keeps the folders below their common parent.
@@ -1295,6 +1848,99 @@ jobs:
             --draft --prerelease \
             --title "Unrest ${TAG#v}" \
             --notes "Beta build. Unrest Launcher ${LAUNCHER_VERSION:-${TAG#v}} with GameGen ${gamegen}. ${platforms} ${signing} Check downloads against SHA256SUMS before running them."
+          if [[ -n "$AWAKEN_RELEASE" ]]; then
+            echo "::warning::This launcher downloads Awaken from $AWAKEN_REPO release $AWAKEN_RELEASE. Upload the awaken-release artifact there and publish that release BEFORE publishing this draft, or Awaken downloads answer 404. The commands are in the summary of the awaken-bundle job."
+          fi
+
+  # Everything the Awaken release in trygentic/awaken must hold, as one
+  # artifact: the product archives exactly as `catalog` hashed and signed
+  # them, their signatures and SHA256SUMS.txt. This workflow's token cannot
+  # write to another repository, so a person uploads these files there; the
+  # job summary gives the commands. Only for a run that listed Awaken: without
+  # a product list there are no signatures and nothing to publish.
+  awaken-bundle:
+    name: Awaken files for its release
+    needs: [awaken, awaken-windows-package, catalog]
+    if: ${{ always() && needs.awaken.result == 'success' && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') && needs.catalog.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWAKEN_RELEASE: ${{ inputs.awaken_release }}
+      PLATFORMS: ${{ inputs.platforms }}
+    steps:
+      # The per-target packages (awaken-<target>); see the note in `catalog`.
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: awaken-*-*
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+      - uses: actions/download-artifact@v5
+        with:
+          name: awaken-signatures
+          path: ${{ runner.temp }}/signatures
+
+      # Each archive must still be the one its receipt describes, and have its
+      # signature; and there must be one per platform of this release.
+      - name: Collect the files and write the checksums
+        run: |
+          set -euo pipefail
+          in="$RUNNER_TEMP/packages"; sigs="$RUNNER_TEMP/signatures"; out="$RUNNER_TEMP/awaken-release"
+          mkdir "$out"
+          count=0
+          for receipt in "$in"/awaken-package-*.json; do
+            [[ -f "$receipt" ]] || { echo "::error::no Awaken receipts in this run's packages"; exit 1; }
+            name="$(jq -r .installLayout.root "$receipt").tar.gz"
+            [[ "$name" =~ ^Awaken-[0-9A-Za-z.-]+-(macos|windows|linux)-[0-9a-z_]+\.tar\.gz$ ]] || { echo "::error::unexpected archive name in $(basename "$receipt")"; exit 1; }
+            if [[ ! -f "$in/$name" || ! -s "$sigs/$name.sig" ]]; then
+              echo "::error::$name or its signature is missing"; ls -l "$in" "$sigs"; exit 1
+            fi
+            echo "$(jq -r .sha256 "$receipt")  $in/$name" | sha256sum -c - >/dev/null \
+              || { echo "::error::$name does not match its receipt"; exit 1; }
+            cp "$in/$name" "$sigs/$name.sig" "$out/"
+            count=$((count + 1))
+          done
+          case "$PLATFORMS" in macos) expected=1 ;; macos-windows) expected=2 ;; *) expected=4 ;; esac
+          if [[ "$count" != "$expected" ]]; then
+            echo "::error::platforms=$PLATFORMS ships $expected Awaken archives, found $count"; ls -l "$in"; exit 1
+          fi
+          cd "$out"
+          sha256sum Awaken-*.tar.gz Awaken-*.tar.gz.sig > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -l
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: awaken-release
+          path: ${{ runner.temp }}/awaken-release/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Say how to upload them
+        run: |
+          version="${AWAKEN_RELEASE#v}"
+          {
+            echo "## Awaken $version: upload to $AWAKEN_REPO"
+            echo
+            echo "The \`awaken-release\` artifact of this run holds the Awaken archives, their signatures and SHA256SUMS.txt. This workflow cannot create a release in $AWAKEN_REPO. Upload the files there, unchanged and under the same names:"
+            echo
+            echo '```sh'
+            echo "gh run download $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY --name awaken-release --dir awaken-release"
+            echo "cd awaken-release"
+            echo "shasum -a 256 -c SHA256SUMS.txt"
+            echo "gh release create $AWAKEN_RELEASE --repo $AWAKEN_REPO --draft --prerelease --title \"Awaken $version\" --notes \"Beta build of Awaken $version. Installed and updated through the Unrest Launcher. Check downloads against SHA256SUMS.txt.\" Awaken-*.tar.gz Awaken-*.tar.gz.sig SHA256SUMS.txt"
+            echo '```'
+            echo
+            echo "The launcher built by this run downloads Awaken from $AWAKEN_REPO release $AWAKEN_RELEASE. Publish that release before the launcher release, or the launcher's Awaken downloads answer 404:"
+            echo
+            echo '```sh'
+            echo "gh release edit $AWAKEN_RELEASE --repo $AWAKEN_REPO --draft=false"
+            echo '```'
+            echo
+            echo "The artifact is kept for 14 days."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # DamnationX goes to the signed, chunked product catalog only (no compiled
   # entry, no archive in the draft). It needs nothing built here, so it runs
