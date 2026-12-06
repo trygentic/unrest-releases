@@ -27,6 +27,39 @@ certificate and ask Apple whether notarization access works. It does not build,
 sign, upload, or publish an app. Its temporary keychain and key file are removed
 even if a check fails.
 
+## Awaken
+
+The release workflow builds Awaken only when its `awaken_release` input names a
+tag, which must be `v` followed by the Awaken version in the source:
+
+```sh
+gh workflow run release.yml --repo trygentic/unrest-releases \
+  -f tag=v0.1.6 -f awaken_release=v0.1.0-beta.1
+```
+
+Awaken is then built for the platforms of the run and, in a tagged run, signed
+and added to the product list compiled into the launcher. Its archives are not
+part of the draft release here. The launcher downloads them from the release
+with that tag in `trygentic/awaken`, which the workflow cannot write to. It
+leaves the files in the run's `awaken-release` artifact, kept for 14 days, and
+the summary of the `awaken-bundle` job prints the commands to upload them:
+
+```sh
+gh run download <run id> --repo trygentic/unrest-releases --name awaken-release --dir awaken-release
+cd awaken-release
+shasum -a 256 -c SHA256SUMS.txt
+gh release create v0.1.0-beta.1 --repo trygentic/awaken --draft --prerelease \
+  --title "Awaken 0.1.0-beta.1" --notes "Beta build of Awaken 0.1.0-beta.1." \
+  Awaken-*.tar.gz Awaken-*.tar.gz.sig SHA256SUMS.txt
+```
+
+Upload the files unchanged and under the same names: the launcher checks each
+download against the size, hash and signature recorded when it was built.
+Publish the Awaken release before the launcher release. Until it is public, the
+launcher's Awaken downloads answer 404.
+
+Without `awaken_release` no Awaken job runs and the release is as before.
+
 ## The product catalog (DamnationX)
 
 Launchers built with the `UNREST_PRODUCT_TUF_ROOT` and `UNREST_PRODUCT_TUF_URL`
