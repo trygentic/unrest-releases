@@ -1502,6 +1502,10 @@ jobs:
           UNREST_PRODUCT_TUF_ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
           UNREST_PRODUCT_TUF_URL: ${{ vars.UNREST_PRODUCT_TUF_URL }}
         run: |
+          # The AppImage tool takes a SIGN variable as a request to sign with
+          # GPG, and fails without a key. Here SIGN is the path of the Apple
+          # signing script, which this step does not use.
+          unset SIGN
           if [[ -n "$UNREST_PRODUCT_TUF_ROOT" && -n "$UNREST_PRODUCT_TUF_URL" ]]; then
             echo "Chunked product catalog: compiled in ($UNREST_PRODUCT_TUF_URL)."
           else
