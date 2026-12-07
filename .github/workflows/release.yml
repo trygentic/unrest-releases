@@ -386,11 +386,11 @@ jobs:
             echo "::error::Release $AWAKEN is already published in $AWAKEN_REPO. A published release is never replaced, and a new build would not match its files. Bump the Awaken version and use a new tag."; exit 1
           fi
           if [[ "$LISTED" == "true" ]]; then
-            printf 'import { releaseURL } from %s\nprocess.exit(releaseURL(process.env.URL ?? "") ? 0 : 1)\n' \
+            printf 'import { productReleaseURL } from %s\nprocess.exit(productReleaseURL(process.env.URL ?? "", "awaken") ? 0 : 1)\n' \
               "\"$GITHUB_WORKSPACE/unrest-launcher/scripts/release/config.ts\"" > "$RUNNER_TEMP/awaken-url.ts"
             url="https://github.com/$AWAKEN_REPO/releases/download/$AWAKEN/Awaken-$version-macos-aarch64.tar.gz"
             if ! URL="$url" bun "$RUNNER_TEMP/awaken-url.ts"; then
-              echo "::error::This source's product list accepts no download link to $AWAKEN_REPO (releaseURL in unrest-launcher/scripts/release/config.ts refuses $url), so Awaken could not be listed and a launcher built from it would not download it. Build a commit that accepts it, or run without awaken_release."; exit 1
+              echo "::error::This source's product list accepts no download link to $AWAKEN_REPO (productReleaseURL in unrest-launcher/scripts/release/config.ts refuses $url), so Awaken could not be listed and a launcher built from it would not download it. Build a commit that accepts it, or run without awaken_release."; exit 1
             fi
             echo "Awaken $version will be built for platforms=$PLATFORMS and listed for the launcher, with downloads from $AWAKEN_REPO release $AWAKEN."
           else
