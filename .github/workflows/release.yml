@@ -13,6 +13,12 @@ name: release
 # tagged run lists it in the launcher's product list with download links to
 # that release. This workflow cannot write to trygentic/awaken: it leaves the
 # files in the `awaken-release` artifact and a person uploads them (README).
+# Or `awaken_published`: a tag of an Awaken release that is already
+# published. Nothing is built; its archives are downloaded, checked against its
+# SHA256SUMS.txt and their product-key signatures, and listed as they are. A
+# launcher release then needs no new Awaken version, and a new Awaken version
+# reaches launchers 0.1.5 and later through the product catalog
+# (product-catalog.yml) without a new launcher.
 #
 # GameGen is the slow part. It can be built here, or on our own machines by
 # "Release (self-hosted)" in trygentic/unrest and handed over with
@@ -52,8 +58,9 @@ name: release
 #    catalog (damnationx_* inputs, or the "DamnationX to the product catalog"
 #    workflow on its own), which is LIVE at once, not a draft; and the
 #    "catalog timestamp" workflow keeps it fresh. Their keys and bucket
-#    settings are listed in damnationx-catalog.yml. GameGen still ships only
-#    through the compiled product list below.
+#    settings are listed in damnationx-catalog.yml. GameGen and Awaken are in
+#    the compiled product list below, and a published release of either can
+#    also go to that catalog with product-catalog.yml.
 #
 # ORDER MATTERS. Apple signing changes an app's bytes, and everything in (2) is
 # a hash or signature of exact bytes. So each app is Apple-signed first and
@@ -115,6 +122,11 @@ on:
         required: false
         type: string
         default: ''
+      awaken_published:
+        description: 'Optional, instead of awaken_release. A PUBLISHED release tag in trygentic/awaken (e.g. v0.1.0-beta.2). Awaken is not built: that release''s archives are checked against its SHA256SUMS.txt and their signatures and listed for the launcher as they are. Needs a tag.'
+        required: false
+        type: string
+        default: ''
       damnationx_release:
         description: 'Optional. A DamnationX release tag in trygentic/damnationx (e.g. v1.6.0-beta.13) to publish to the chunked product catalog in this run. LIVE at once, not part of the draft. Leave empty for none.'
         required: false
@@ -169,9 +181,16 @@ jobs:
           REUSE: ${{ inputs.reuse_gamegen_from_run }}
           PLATFORMS: ${{ inputs.platforms }}
           AWAKEN: ${{ inputs.awaken_release }}
+          AWAKEN_PUBLISHED: ${{ inputs.awaken_published }}
         run: |
           if [[ -n "$AWAKEN" && ! "$AWAKEN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::awaken_release must look like v1.2.3 or v1.2.3-beta.1"; exit 1
+          fi
+          if [[ -n "$AWAKEN_PUBLISHED" && ! "$AWAKEN_PUBLISHED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::awaken_published must look like v1.2.3 or v1.2.3-beta.1"; exit 1
+          fi
+          if [[ -n "$AWAKEN" && -n "$AWAKEN_PUBLISHED" ]]; then
+            echo "::error::give awaken_release (build a new Awaken) or awaken_published (list a published one), not both"; exit 1
           fi
           if [[ -n "$REUSE" && ! "$REUSE" =~ ^[0-9]+$ ]]; then
             echo "::error::reuse_gamegen_from_run must be a number"; exit 1
@@ -396,6 +415,28 @@ jobs:
           else
             echo "::notice::Awaken $version will be built and packaged, but not signed or listed: that needs a tag and UNREST_PRODUCT_PUBLIC_KEY. Its packages stay in this run's artifacts."
           fi
+
+      # awaken_published, before hours of building: the source can list a
+      # published archive (published-product.ts), the release is published
+      # (a draft's links would answer 404), and this run lists at all.
+      - name: Check the published Awaken release
+        if: ${{ inputs.awaken_published != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWAKEN_PUBLISHED: ${{ inputs.awaken_published }}
+          LISTED: ${{ inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f unrest-launcher/scripts/release/published-product.ts ]] || ! grep -q "'published' in input" unrest-launcher/scripts/release/create-gamegen-test-catalog.ts; then
+            echo "::error::This source cannot list a published Awaken release (no scripts/release/published-product.ts). Build a newer commit, or use awaken_release."; exit 1
+          fi
+          if [[ "$LISTED" != "true" ]]; then
+            echo "::error::awaken_published only lists Awaken in a tagged run's product list, which needs a tag and UNREST_PRODUCT_PUBLIC_KEY"; exit 1
+          fi
+          if ! gh api "repos/$AWAKEN_REPO/releases/tags/$AWAKEN_PUBLISHED" --jq .tag_name >/dev/null 2>&1; then
+            echo "::error::$AWAKEN_REPO has no published release $AWAKEN_PUBLISHED. Publish it first, or build Awaken with awaken_release."; exit 1
+          fi
+          echo "Awaken ${AWAKEN_PUBLISHED#v} will be listed from $AWAKEN_REPO release $AWAKEN_PUBLISHED, not built."
 
   gamegen:
     needs: validate
@@ -1218,6 +1259,8 @@ jobs:
     env:
       # "yes" when this run built Awaken.
       AWAKEN: ${{ needs.awaken.result == 'success' && 'yes' || '' }}
+      # The published Awaken release this run lists instead, if any.
+      AWAKEN_PUBLISHED: ${{ inputs.awaken_published }}
     steps:
       - name: Mint a read-only token for the source
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
@@ -1272,6 +1315,36 @@ jobs:
           path: ${{ runner.temp }}/awaken
           merge-multiple: true
 
+      # awaken_published: that release's archives for this run's platforms, as
+      # published. Each must be in its SHA256SUMS.txt, with its signature, and
+      # match it; the product list then checks each signature against the
+      # product key and the archive's layout before listing it.
+      - name: Download the published Awaken release
+        if: ${{ env.AWAKEN_PUBLISHED != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/awaken-published"
+          mkdir "$dir"
+          case "$PLATFORMS" in
+            macos) wanted="macos-aarch64" ;;
+            macos-windows) wanted="macos-aarch64 windows-x86_64" ;;
+            *) wanted="macos-aarch64 windows-x86_64 linux-x86_64 linux-aarch64" ;;
+          esac
+          gh release download "$AWAKEN_PUBLISHED" --repo "$AWAKEN_REPO" --dir "$dir" --pattern SHA256SUMS.txt
+          for platform in $wanted; do
+            name="Awaken-${AWAKEN_PUBLISHED#v}-$platform.tar.gz"
+            for file in "$name" "$name.sig"; do
+              grep -qxF "$file" < <(cut -c67- "$dir/SHA256SUMS.txt") \
+                || { echo "::error::$AWAKEN_REPO $AWAKEN_PUBLISHED: SHA256SUMS.txt does not list $file"; exit 1; }
+            done
+            gh release download "$AWAKEN_PUBLISHED" --repo "$AWAKEN_REPO" --dir "$dir" --pattern "$name" --pattern "$name.sig"
+          done
+          (cd "$dir" && sha256sum --ignore-missing -c SHA256SUMS.txt)
+          ls -l "$dir"
+
       # The only step that holds the product key. The signer prints key
       # material, so its output is discarded.
       - name: Sign the GameGen and Awaken archives
@@ -1299,6 +1372,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           AWAKEN_RELEASE: ${{ inputs.awaken_release }}
           PLATFORMS: ${{ inputs.platforms }}
+          PUBLIC_KEY: ${{ vars.UNREST_PRODUCT_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           echo '[]' > "$RUNNER_TEMP/input.json"
@@ -1329,6 +1403,18 @@ jobs:
                 echo "::error::$(basename "$receipt") is Awaken $(jq -r .version "$receipt"), but awaken_release is $AWAKEN_RELEASE"; exit 1
               fi
               add "$awaken" "$receipt" "https://github.com/$AWAKEN_REPO/releases/download/$AWAKEN_RELEASE"
+            done
+          fi
+          # A published Awaken: listed as it is, its link to its own release.
+          if [[ -n "$AWAKEN_PUBLISHED" ]]; then
+            dir="$RUNNER_TEMP/awaken-published"
+            for archive in "$dir"/Awaken-*.tar.gz; do
+              name=$(basename "$archive")
+              sha=$(awk -v name="$name" '$2 == name { print $1 }' "$dir/SHA256SUMS.txt")
+              jq --arg published "$archive" --arg sha "$sha" --arg key "$PUBLIC_KEY" \
+                 --arg url "https://github.com/$AWAKEN_REPO/releases/download/$AWAKEN_PUBLISHED/$name" \
+                 '. + [{published: $published, sha256: $sha, url: $url, publicKey: $key}]' \
+                 "$RUNNER_TEMP/input.json" > "$RUNNER_TEMP/input.next" && mv "$RUNNER_TEMP/input.next" "$RUNNER_TEMP/input.json"
             done
           fi
           bun scripts/release/create-gamegen-test-catalog.ts "$RUNNER_TEMP/input.json" "$RUNNER_TEMP/products-v1.json"
