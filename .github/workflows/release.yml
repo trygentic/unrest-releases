@@ -1422,6 +1422,7 @@ jobs:
           # One launcher release check imports a helper from unrest-agent/scripts.
           sparse-checkout: |
             unrest-launcher
+            awaken-sf6
             packages
             unrest-agent/scripts
             # The launcher's release tests read GameGen's version file.
@@ -1495,6 +1496,10 @@ jobs:
       # The chunked catalog's pinned root and URL are compiled in (option_env!)
       # whenever both are set; `validate` checked them. A variable that is set
       # but empty would count as set, so empty ones are removed.
+      - name: Install Zig for the SF6 CrossOver plugin
+        if: runner.os == 'macOS' && hashFiles('awaken-sf6/shim/d3dmetal_shim.c') != ''
+        run: command -v zig || brew install zig
+
       - name: Package the launcher
         env:
           UNREST_UPDATER_PUBLIC_KEY: ${{ vars.UNREST_UPDATER_PUBLIC_KEY }}
