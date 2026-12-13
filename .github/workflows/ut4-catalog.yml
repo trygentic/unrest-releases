@@ -160,6 +160,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             unrest-launcher
+            awaken-sf6
             packages
 
       - name: Install Linux build dependencies for Tauri crate
