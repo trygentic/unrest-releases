@@ -203,6 +203,7 @@ jobs:
           sparse-checkout: |
             unrest-launcher
             packages
+            awaken-sf6
 
       - name: Check that this source can publish
         run: |
