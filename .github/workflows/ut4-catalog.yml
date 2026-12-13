@@ -1,0 +1,250 @@
+name: UT4 to the product catalog
+
+# Publishes a staged Unreal Tournament 4 (UE 5.9) build to the launcher's
+# signed, chunked product catalog (unrest-launcher/CHUNKED-UPDATES.md in
+# trygentic/unrest): a TUF repository in the DigitalOcean Spaces bucket.
+#
+# THIS IS LIVE. After metadata/timestamp.json is uploaded, every launcher at
+# min_launcher or later offers the new UT4 version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'UT4 version string, e.g. 0.1.0-alpha.1'
+        required: true
+        type: string
+      staging_key:
+        description: 'Private staging object key in UNREST_PRODUCTS_SPACES_BUCKET, e.g. staging/ut4/UT4-0.1.0-alpha.1-macos-aarch64.tar.gz'
+        required: true
+        type: string
+      sha256:
+        description: 'Expected 64-hex SHA-256 of the staged tar.gz archive'
+        required: true
+        type: string
+      os:
+        description: 'Target OS'
+        required: true
+        type: choice
+        options:
+          - macos
+          - windows
+          - linux
+        default: macos
+      arch:
+        description: 'Target CPU architecture'
+        required: true
+        type: choice
+        options:
+          - aarch64
+          - x86_64
+        default: aarch64
+      entrypoint:
+        description: 'Relative entrypoint inside the archive, e.g. UnrealTournament-Mac-Shipping.app'
+        required: true
+        type: string
+        default: UnrealTournament-Mac-Shipping.app
+      entry_mode:
+        description: 'Launcher entry mode'
+        required: true
+        type: choice
+        options:
+          - app
+          - executable
+        default: app
+      min_launcher:
+        description: 'Oldest launcher version offered this UT4 build'
+        required: false
+        type: string
+        default: '0.1.9'
+      source_ref:
+        description: 'Ref in trygentic/unrest for the publishing tools: main, a v* tag, or a commit SHA.'
+        required: false
+        type: string
+        default: 'main'
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: trygentic/unrest
+  RUSTFLAGS: --cap-lints allow
+  CARGO_TERM_COLOR: never
+
+jobs:
+  publish:
+    name: Publish UT4 ${{ inputs.version }} (${{ inputs.os }}-${{ inputs.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: unrest-products-catalog
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCRIPT: unrest-launcher/scripts/release/chunked-catalog.sh
+    steps:
+      - name: Validate inputs
+        env:
+          VERSION: ${{ inputs.version }}
+          STAGING_KEY: ${{ inputs.staging_key }}
+          SHA256: ${{ inputs.sha256 }}
+          MIN_LAUNCHER: ${{ inputs.min_launcher }}
+          REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          echo "REPO=$RUNNER_TEMP/catalog" >> "$GITHUB_ENV"
+          if [[ "$REF" != "main" && ! "$REF" =~ ^v[0-9] && ! "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::source_ref must be main, a v* tag or a commit SHA"; exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::version must look like 0.1.0-alpha.1"; exit 1
+          fi
+          if [[ ! "$STAGING_KEY" =~ ^staging/ut4/[A-Za-z0-9._-]+\.tar\.gz$ ]]; then
+            echo "::error::staging_key must be under staging/ut4/*.tar.gz"; exit 1
+          fi
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::sha256 must be 64 lowercase hex digits"; exit 1
+          fi
+          if [[ ! "$MIN_LAUNCHER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::min_launcher must be a plain x.y.z launcher version"; exit 1
+          fi
+          echo "UT4 $VERSION from $STAGING_KEY (launchers $MIN_LAUNCHER and later)"
+
+      - name: Free runner disk space for large game archive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h "$RUNNER_TEMP" /
+
+      - name: Check the catalog settings
+        env:
+          ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          URL: ${{ vars.UNREST_PRODUCT_TUF_URL }}
+          BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+          HAS_UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 != '' }}
+          HAS_UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 != '' }}
+          HAS_UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID != '' }}
+          HAS_UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in UNREST_TUF_TARGETS_KEY_B64 UNREST_TUF_SNAPSHOT_KEY_B64 UNREST_TUF_TIMESTAMP_KEY_B64 UNREST_PRODUCTS_SPACES_KEY_ID UNREST_PRODUCTS_SPACES_SECRET; do
+            has="HAS_$name"; [[ "${!has}" == "true" ]] || missing+=("secret $name")
+          done
+          [[ -n "$ROOT" ]] || missing+=("variable UNREST_PRODUCT_TUF_ROOT")
+          [[ -n "$URL" ]] || missing+=("variable UNREST_PRODUCT_TUF_URL")
+          [[ -n "$BUCKET" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_BUCKET")
+          [[ -n "$ENDPOINT" ]] || missing+=("variable UNREST_PRODUCTS_SPACES_ENDPOINT")
+          if [[ ${#missing[@]} -gt 0 ]]; then echo "::error::The chunked catalog is not configured. Missing: ${missing[*]}"; exit 1; fi
+          echo "Publishing to bucket $BUCKET at $ENDPOINT; launchers read $URL"
+
+      - name: Mint a read-only token for the source
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: source
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-contents: read
+
+      - name: Check out the publishing tools
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ steps.source.outputs.token }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            unrest-launcher
+            packages
+
+      - name: Install Linux build dependencies for Tauri crate
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+
+      - name: Build chunk_publish
+        working-directory: unrest-launcher/src/products/unrest/native
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          mkdir -p ../../../../dist/unrest
+          echo '<!doctype html><title>placeholder</title>' > ../../../../dist/unrest/index.html
+          cargo build --locked --release --example chunk_publish
+          ls -l target/release/examples/chunk_publish
+
+      - name: Download staged UT4 archive from Spaces
+        env:
+          BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+          STAGING_KEY: ${{ inputs.staging_key }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ut4"
+          env -u AWS_PROFILE -u AWS_DEFAULT_PROFILE -u AWS_SESSION_TOKEN -u AWS_SECURITY_TOKEN \
+            AWS_DEFAULT_REGION=us-east-1 AWS_REGION=us-east-1 \
+            AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true \
+            AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
+            aws --endpoint-url "$ENDPOINT" --no-cli-pager s3 cp \
+            "s3://$BUCKET/$STAGING_KEY" "$RUNNER_TEMP/ut4/archive.tar.gz" --no-progress --only-show-errors
+          ls -lh "$RUNNER_TEMP/ut4/archive.tar.gz"
+
+      - name: Read the live catalog
+        env:
+          UNREST_PRODUCT_TUF_ROOT: ${{ vars.UNREST_PRODUCT_TUF_ROOT }}
+          UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+        run: bash "$SCRIPT" pull "$REPO"
+
+      - name: Verify, chunk, and sign UT4
+        env:
+          UNREST_UT4_VERSION: ${{ inputs.version }}
+          UNREST_UT4_OS: ${{ inputs.os }}
+          UNREST_UT4_ARCH: ${{ inputs.arch }}
+          UNREST_UT4_ENTRYPOINT: ${{ inputs.entrypoint }}
+          UNREST_UT4_ENTRY_MODE: ${{ inputs.entry_mode }}
+          UNREST_UT4_MIN_LAUNCHER: ${{ inputs.min_launcher }}
+          SHA256: ${{ inputs.sha256 }}
+          UNREST_TUF_TARGETS_KEY_B64: ${{ secrets.UNREST_TUF_TARGETS_KEY_B64 }}
+          UNREST_TUF_SNAPSHOT_KEY_B64: ${{ secrets.UNREST_TUF_SNAPSHOT_KEY_B64 }}
+          UNREST_TUF_TIMESTAMP_KEY_B64: ${{ secrets.UNREST_TUF_TIMESTAMP_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          bash "$SCRIPT" publish-ut4 "$REPO" "$RUNNER_TEMP/ut4/archive.tar.gz" "$SHA256"
+          rm -f "$RUNNER_TEMP/ut4/archive.tar.gz"
+
+      - name: Upload to the bucket
+        env:
+          UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+          UNREST_PRODUCTS_SPACES_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          UNREST_PRODUCTS_SPACES_SECRET: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+        run: bash "$SCRIPT" upload "$REPO"
+
+      - name: Summary
+        env:
+          VERSION: ${{ inputs.version }}
+          MIN_LAUNCHER: ${{ inputs.min_launcher }}
+        run: |
+          {
+            echo "## Unreal Tournament 4 $VERSION is in the product catalog"
+            echo
+            echo "For launchers $MIN_LAUNCHER and later. Targets:"
+            find "$REPO/targets" -type f ! -name '.*' | sed 's|.*/[0-9a-f]\{64\}\.|- |'
+            echo
+            echo "Catalog timestamp version $(jq .signed.version "$REPO/metadata/timestamp.json"), expires $(jq -r .signed.expires "$REPO/metadata/timestamp.json")."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove keys and work files
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP"/tuf-keys.* "$RUNNER_TEMP"/chunked-catalog.* "$RUNNER_TEMP/catalog" "$RUNNER_TEMP/ut4"
