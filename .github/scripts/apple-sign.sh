@@ -5,7 +5,7 @@
 #
 #   apple-sign.sh import-cert              make a temporary keychain from MAC_CERT_P12
 #   apple-sign.sh check-notary             ask Apple whether the notarization key works
-#   apple-sign.sh sign App.app [helper-entitlements.plist]
+#   apple-sign.sh sign App.app [helper-entitlements.plist] [app-entitlements.plist]
 #   apple-sign.sh notarize App.app         submit to Apple, wait, staple the ticket
 #   apple-sign.sh verify App.app           the checks a user's Mac will make
 #   apple-sign.sh cleanup                  delete the keychain and the API key file
@@ -228,10 +228,11 @@ keeps_own_signature() { # path kind
 }
 
 sign_app() {
-  local app="${1:?usage: apple-sign.sh sign App.app [helper-entitlements.plist]}" helper_entitlements="${2:-}"
+  local app="${1:?usage: apple-sign.sh sign App.app [helper-entitlements.plist] [app-entitlements.plist]}" helper_entitlements="${2:-}" app_entitlements="${3:-}"
   [[ -n "${APPLE_SIGN_IDENTITY:-}" ]] || die "APPLE_SIGN_IDENTITY is not set; run import-cert first"
   [[ -d "$app/Contents/MacOS" ]] || die "$app is not an app bundle"
   [[ -z "$helper_entitlements" || -f "$helper_entitlements" ]] || die "no such entitlements file: $helper_entitlements"
+  [[ -z "$app_entitlements" || -f "$app_entitlements" ]] || die "no such entitlements file: $app_entitlements"
   app="${app%/}"
   local main list signed=0 kept=0 path kind
   main="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
@@ -275,8 +276,10 @@ sign_app() {
   done
 
   # 3. Last, the app itself: its main executable and the seal over every file
-  #    in it. It needs no entitlements: the window is the system WebView.
-  sign_one "$app"
+  #    in it. GameGen's needs no entitlements: the window is the system
+  #    WebView. The launcher's compiles WebAssembly at run time and gets
+  #    launcher-entitlements.plist; without it macOS kills it at launch.
+  sign_one "$app" "$app_entitlements"
   echo "signed  $(basename "$app") (the app), after $signed nested items; kept $kept signed by their own developer"
 }
 
@@ -346,5 +349,5 @@ case "${1:-}" in
   notarize) shift; notarize_app "$@" ;;
   verify) shift; verify_app "$@" ;;
   cleanup) cleanup ;;
-  *) echo "usage: apple-sign.sh import-cert | check-notary | sign App.app [entitlements] | notarize App.app | verify App.app | cleanup" >&2; exit 2 ;;
+  *) echo "usage: apple-sign.sh import-cert | check-notary | sign App.app [helper-entitlements] [app-entitlements] | notarize App.app | verify App.app | cleanup" >&2; exit 2 ;;
 esac
