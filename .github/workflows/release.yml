@@ -102,6 +102,10 @@ on:
         description: 'Optional. A published release tag in THIS repository (e.g. v0.1.12) whose already-signed GameGen archives and receipts should be reused without rebuilding or Apple-signing GameGen. Cuts ~25-30 min off launcher-only releases.'
         required: false
         type: string
+      launcher_run_id:
+        description: 'Optional. Run ID of a successful "Launcher (self-hosted)" run on main in trygentic/unrest. Skips building the launcher on ephemeral GitHub VMs; downloads those prebuilt packages, Apple-signs/notarizes Unrest.app here, and hands them to draft-release.'
+        required: false
+        type: string
       platforms:
         description: 'Which platforms this release ships. "all": macOS, Windows and the Linux launcher (x64 and ARM64). "macos-windows": no Linux file. "macos": nothing for Windows or Linux is built, listed or released.'
         required: false
@@ -174,6 +178,7 @@ jobs:
           RUN: ${{ inputs.gamegen_run_id }}
           REUSE: ${{ inputs.reuse_gamegen_from_run }}
           PUBLISHED: ${{ inputs.gamegen_published }}
+          LAUNCHER_RUN: ${{ inputs.launcher_run_id }}
           PLATFORMS: ${{ inputs.platforms }}
           AWAKEN: ${{ inputs.awaken_release }}
         run: |
@@ -201,6 +206,9 @@ jobs:
           fi
           if [[ -n "$RUN" && ! "$RUN" =~ ^[0-9]+$ ]]; then
             echo "::error::gamegen_run_id must be a number"; exit 1
+          fi
+          if [[ -n "$LAUNCHER_RUN" && ! "$LAUNCHER_RUN" =~ ^[0-9]+$ ]]; then
+            echo "::error::launcher_run_id must be a number"; exit 1
           fi
           case "$PLATFORMS" in
             macos)
@@ -372,7 +380,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: ${{ inputs.awaken_release != '' }}
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
 
       # Awaken's checks, before hours of building:
       #   - the source can build and package Awaken at all
@@ -466,7 +474,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 25.8.1
@@ -1071,7 +1079,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: runner.os != 'Windows'
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
       # The toolchain the GameGen job builds the same daemon with.
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -1317,7 +1325,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
 
       - uses: actions/download-artifact@v5
         with:
@@ -1396,7 +1404,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
@@ -1518,7 +1526,7 @@ jobs:
     # named here too: no launcher is built without the Awaken this run was
     # asked to list.
     needs: [validate, apple-preflight, catalog, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, awaken, awaken-windows-package]
-    if: ${{ always() && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && needs.gamegen-published.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    if: ${{ always() && inputs.launcher_run_id == '' && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && needs.gamegen-published.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     name: Launcher ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -1585,7 +1593,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
@@ -1772,12 +1780,216 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Fast-path for prebuilt self-hosted launcher packages (input `launcher_run_id`):
+  # downloads `launcher-unsigned-<target>` artifacts from a successful
+  # "Launcher (self-hosted)" run on main in trygentic/unrest, verifies each
+  # artifact's `source-sha.txt` against `needs.validate.outputs.source_sha`,
+  # Apple-signs/notarizes Unrest.app on macOS here so signing keys never leave
+  # this repository, and uploads the exact same `launcher-<target>` artifacts
+  # that `draft-release` expects.
+  launcher-prebuilt:
+    name: Launcher from a self-hosted build
+    needs: [validate, apple-preflight]
+    if: ${{ always() && inputs.launcher_run_id != '' && needs.validate.result == 'success' && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUN_ID: ${{ inputs.launcher_run_id }}
+      PLATFORMS: ${{ inputs.platforms }}
+      SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+      LAUNCHER_VERSION: ${{ needs.validate.outputs.launcher_version }}
+      APPLE: ${{ needs.validate.outputs.apple }}
+      SIGN_UPDATES: ${{ vars.UNREST_UPDATER_PUBLIC_KEY != '' && 'yes' || '' }}
+    steps:
+      - name: Mint a read-only token for the build
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        id: read
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          owner: trygentic
+          repositories: unrest
+          permission-actions: read
+          permission-contents: read
+
+      # Only a finished, successful run of the self-hosted launcher workflow on
+      # main counts, and every downloaded artifact must carry a source-sha.txt
+      # matching the commit validated for this release.
+      - name: Verify the build and download unsigned launcher packages
+        env:
+          GH_TOKEN: ${{ steps.read.outputs.token }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$SOURCE_REPO/actions/runs/$RUN_ID")
+          check() { test "$(jq -r "$1" <<<"$run")" = "$2" || { echo "::error::run $RUN_ID: $1 is not $2"; exit 1; }; }
+          check .path .github/workflows/launcher-selfhosted.yml
+          check .head_branch main
+          check .event workflow_dispatch
+          check .status completed
+          check .conclusion success
+
+          targets=(aarch64-apple-darwin)
+          if [[ "$PLATFORMS" != "macos" ]]; then targets+=(x86_64-pc-windows-msvc); fi
+          if [[ "$PLATFORMS" == "all" ]]; then targets+=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu); fi
+
+          for target in "${targets[@]}"; do
+            dir="$RUNNER_TEMP/unsigned/$target"
+            mkdir -p "$dir"
+            gh run download "$RUN_ID" --repo "$SOURCE_REPO" --name "launcher-unsigned-$target" --dir "$dir" \
+              || { echo "::error::run $RUN_ID has no launcher-unsigned-$target artifact"; exit 1; }
+            sha_file="$dir/source-sha.txt"
+            if [[ ! -f "$sha_file" ]]; then
+              echo "::error::launcher-unsigned-$target in run $RUN_ID has no source-sha.txt"; ls -la "$dir"; exit 1
+            fi
+            built_sha=$(tr -d '[:space:]' < "$sha_file")
+            if [[ "$built_sha" != "$SOURCE_SHA" ]]; then
+              echo "::error::launcher-unsigned-$target in run $RUN_ID was built from $built_sha, expected $SOURCE_SHA"; exit 1
+            fi
+            echo "launcher-unsigned-$target: verified source-sha.txt ($built_sha)"
+          done
+
+          # Locate or unpack Unrest.app for signing and/or re-archiving.
+          mac_in="$RUNNER_TEMP/unsigned/aarch64-apple-darwin"
+          app_dir=$(find "$mac_in" -maxdepth 3 -type d -name 'Unrest.app' | head -n 1 || true)
+          if [[ -z "$app_dir" ]]; then
+            zip_in=$(find "$mac_in" -maxdepth 3 -type f -name 'Unrest_*-inspection.zip' | head -n 1 || true)
+            tar_in=$(find "$mac_in" -maxdepth 3 -type f -name 'Unrest.app.tar.gz' | head -n 1 || true)
+            mkdir -p "$RUNNER_TEMP/macos-work"
+            if [[ -n "$zip_in" ]]; then
+              /usr/bin/ditto -x -k "$zip_in" "$RUNNER_TEMP/macos-work"
+              app_dir="$RUNNER_TEMP/macos-work/Unrest.app"
+            elif [[ -n "$tar_in" ]]; then
+              /usr/bin/tar -xzf "$tar_in" -C "$RUNNER_TEMP/macos-work"
+              app_dir="$RUNNER_TEMP/macos-work/Unrest.app"
+            fi
+          fi
+          if [[ -z "$app_dir" || ! -d "$app_dir" ]]; then
+            echo "::error::launcher-unsigned-aarch64-apple-darwin in run $RUN_ID contains no Unrest.app"; ls -lR "$mac_in"; exit 1
+          fi
+          {
+            echo "APP=$app_dir"
+            echo "SIGN=$GITHUB_WORKSPACE/release-tools/.github/scripts/apple-sign.sh"
+          } >> "$GITHUB_ENV"
+
+          # Stage Windows and Linux packages into clean per-target output folders
+          # (no source-sha.txt or stray files).
+          if [[ "$PLATFORMS" != "macos" ]]; then
+            win_in="$RUNNER_TEMP/unsigned/x86_64-pc-windows-msvc"
+            win_out="$RUNNER_TEMP/out/x86_64-pc-windows-msvc"
+            mkdir -p "$win_out"
+            win_exe=$(find "$win_in" -maxdepth 3 -type f -name 'Unrest_*-setup.exe' | head -n 1 || true)
+            if [[ -z "$win_exe" ]]; then
+              echo "::error::launcher-unsigned-x86_64-pc-windows-msvc in run $RUN_ID has no Unrest_*-setup.exe"; ls -lR "$win_in"; exit 1
+            fi
+            cp "$win_exe" "$win_out/"
+          fi
+
+          if [[ "$PLATFORMS" == "all" ]]; then
+            for pair in "x86_64-unknown-linux-gnu:amd64" "aarch64-unknown-linux-gnu:aarch64"; do
+              target="${pair%%:*}"
+              arch="${pair##*:}"
+              lin_in="$RUNNER_TEMP/unsigned/$target"
+              lin_out="$RUNNER_TEMP/out/$target"
+              mkdir -p "$lin_out"
+              appimage=$(find "$lin_in" -maxdepth 3 -type f -name "Unrest_*_${arch}.AppImage" | head -n 1 || true)
+              if [[ -z "$appimage" ]]; then
+                echo "::error::launcher-unsigned-$target in run $RUN_ID has no Unrest_*_${arch}.AppImage"; ls -lR "$lin_in"; exit 1
+              fi
+              cp "$appimage" "$lin_out/"
+            done
+          fi
+
+      # ---- Apple signing (macOS, when the five settings exist) ----
+      - name: Check out the signing script
+        if: ${{ env.APPLE == 'yes' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          path: release-tools
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Import the Developer ID certificate
+        if: ${{ env.APPLE == 'yes' }}
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: bash "$SIGN" import-cert
+
+      - name: Sign Unrest.app
+        if: ${{ env.APPLE == 'yes' }}
+        run: bash "$SIGN" sign "$APP"
+
+      - name: Notarize and staple
+        if: ${{ env.APPLE == 'yes' }}
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: bash "$SIGN" notarize "$APP"
+
+      - name: Verify the signed app
+        if: ${{ env.APPLE == 'yes' }}
+        run: bash "$SIGN" verify "$APP"
+
+      - name: Archive Unrest.app
+        run: |
+          set -euo pipefail
+          mac_out="$RUNNER_TEMP/out/aarch64-apple-darwin"
+          mkdir -p "$mac_out"
+          zip="$mac_out/Unrest_${LAUNCHER_VERSION}_aarch64-inspection.zip"
+          /usr/bin/ditto -c -k --keepParent "$APP" "$zip"
+          if [[ "$SIGN_UPDATES" == "yes" ]]; then
+            COPYFILE_DISABLE=1 /usr/bin/tar -czf "$mac_out/Unrest.app.tar.gz" -C "$(dirname "$APP")" "$(basename "$APP")"
+          fi
+          if [[ "$APPLE" == "yes" ]]; then
+            mkdir -p "$RUNNER_TEMP/recheck"
+            /usr/bin/ditto -x -k "$zip" "$RUNNER_TEMP/recheck"
+            bash "$SIGN" verify "$RUNNER_TEMP/recheck/Unrest.app"
+          fi
+          ls -lR "$RUNNER_TEMP/out"
+
+      - name: Delete the keychain
+        if: ${{ always() && env.APPLE == 'yes' }}
+        run: bash "$SIGN" cleanup
+
+      # Re-published under the exact launcher-<target> names `draft-release` expects.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: launcher-aarch64-apple-darwin
+          path: ${{ runner.temp }}/out/aarch64-apple-darwin/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ inputs.platforms != 'macos' }}
+        with:
+          name: launcher-x86_64-pc-windows-msvc
+          path: ${{ runner.temp }}/out/x86_64-pc-windows-msvc/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ inputs.platforms == 'all' }}
+        with:
+          name: launcher-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/out/x86_64-unknown-linux-gnu/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ inputs.platforms == 'all' }}
+        with:
+          name: launcher-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/out/aarch64-unknown-linux-gnu/
+          if-no-files-found: error
+          retention-days: 14
+
   draft-release:
     name: Draft release
-    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, launcher, catalog, awaken, awaken-windows-package]
+    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, launcher, launcher-prebuilt, catalog, awaken, awaken-windows-package]
     # A failed Apple signing stops the release: nothing ships unsigned by accident.
     # So does a failed Awaken build, when this run was asked for Awaken.
-    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success' || needs.gamegen-published.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && needs.launcher.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success' || needs.gamegen-published.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.launcher.result == 'success' || needs.launcher-prebuilt.result == 'success') && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1904,7 +2116,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: ${{ env.SIGN_UPDATES == 'yes' }}
         with:
-          bun-version: 1.3.10
+          bun-version: 1.3.14
 
       - name: Install the release tooling
         if: ${{ env.SIGN_UPDATES == 'yes' }}
