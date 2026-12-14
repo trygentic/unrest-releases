@@ -165,6 +165,8 @@ jobs:
       - name: Build launcher-core.wasm component
         if: ${{ inputs.include_wasm }}
         working-directory: unrest-launcher
+        env:
+          RUSTFLAGS: ""
         run: |
           set -euo pipefail
           cargo build \
