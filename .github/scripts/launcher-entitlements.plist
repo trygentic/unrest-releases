@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- For Unrest.app's own executable. Since 0.1.14 the launcher runs its
+       launcher-core and plugins as WebAssembly components with Wasmtime's
+       Cranelift compiler, which writes machine code into memory and runs it.
+       The hardened runtime kills the app at launch without allow-jit and,
+       because Wasmtime maps that memory without MAP_JIT,
+       allow-unsigned-executable-memory as well (the same pair as Awaken's
+       daemon, awaken/packaging/macos/daemon.entitlements in the source). -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

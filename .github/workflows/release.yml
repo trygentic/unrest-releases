@@ -1710,10 +1710,11 @@ jobs:
           MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         run: bash "$SIGN" import-cert
 
-      # The launcher holds no helper programs and needs no entitlements.
+      # The launcher holds no helper programs. Its own executable compiles
+      # WebAssembly at run time, so it needs the JIT entitlements.
       - name: Sign Unrest.app
         if: ${{ env.APPLE == 'yes' }}
-        run: bash "$SIGN" sign "$APP"
+        run: bash "$SIGN" sign "$APP" "" "$(dirname "$SIGN")/launcher-entitlements.plist"
 
       # Fails the job, with Apple's log, if Apple says no.
       - name: Notarize and staple
@@ -1988,7 +1989,7 @@ jobs:
 
       - name: Sign Unrest.app
         if: ${{ env.APPLE == 'yes' }}
-        run: bash "$SIGN" sign "$APP"
+        run: bash "$SIGN" sign "$APP" "" "$(dirname "$SIGN")/launcher-entitlements.plist"
 
       - name: Notarize and staple
         if: ${{ env.APPLE == 'yes' }}
