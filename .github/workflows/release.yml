@@ -1781,18 +1781,21 @@ jobs:
           retention-days: 14
 
   # Fast-path for prebuilt self-hosted launcher packages (input `launcher_run_id`):
-  # downloads `launcher-unsigned-<target>` artifacts from a successful
-  # "Launcher (self-hosted)" run on main in trygentic/unrest, verifies each
-  # artifact's `source-sha.txt` against `needs.validate.outputs.source_sha`,
-  # Apple-signs/notarizes Unrest.app on macOS here so signing keys never leave
-  # this repository, and uploads the exact same `launcher-<target>` artifacts
-  # that `draft-release` expects.
+  # verifies the "Launcher (self-hosted)" run on main in trygentic/unrest via the
+  # GitHub API, downloads the unsigned target directories from private DigitalOcean
+  # Spaces (`s3://$UNREST_PRODUCTS_SPACES_BUCKET/ci-staging/launcher/<run_id>/<target>/`),
+  # verifies `source-sha.txt` against `needs.validate.outputs.source_sha` and every
+  # file against `SHA256SUMS`, Apple-signs/notarizes Unrest.app on macOS here so
+  # signing keys never leave this repository, and uploads the exact same
+  # `launcher-<target>` artifacts that `draft-release` expects.
   launcher-prebuilt:
     name: Launcher from a self-hosted build
     needs: [validate, apple-preflight]
     if: ${{ always() && inputs.launcher_run_id != '' && needs.validate.result == 'success' && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') }}
     runs-on: macos-15
     timeout-minutes: 60
+    outputs:
+      has_linux_arm64: ${{ steps.fetch.outputs.has_linux_arm64 }}
     defaults:
       run:
         shell: bash
@@ -1816,9 +1819,8 @@ jobs:
           permission-contents: read
 
       # Only a finished, successful run of the self-hosted launcher workflow on
-      # main counts, and every downloaded artifact must carry a source-sha.txt
-      # matching the commit validated for this release.
-      - name: Verify the build and download unsigned launcher packages
+      # main counts.
+      - name: Verify the self-hosted build
         env:
           GH_TOKEN: ${{ steps.read.outputs.token }}
         run: |
@@ -1830,25 +1832,87 @@ jobs:
           check .event workflow_dispatch
           check .status completed
           check .conclusion success
+          echo "Verified self-hosted launcher run $RUN_ID (head_sha=$(jq -r .head_sha <<<"$run"))."
+
+      # Download unsigned target packages from private DigitalOcean Spaces and
+      # verify both source-sha.txt and SHA256SUMS before any signing or staging.
+      - name: Download and verify unsigned launcher packages from Spaces
+        id: fetch
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.UNREST_PRODUCTS_SPACES_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UNREST_PRODUCTS_SPACES_SECRET }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          UNREST_PRODUCTS_SPACES_BUCKET: ${{ vars.UNREST_PRODUCTS_SPACES_BUCKET }}
+          UNREST_PRODUCTS_SPACES_ENDPOINT: ${{ vars.UNREST_PRODUCTS_SPACES_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UNREST_PRODUCTS_SPACES_BUCKET" || -z "$UNREST_PRODUCTS_SPACES_ENDPOINT" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
+            echo "::error::Missing DigitalOcean Spaces configuration (UNREST_PRODUCTS_SPACES_BUCKET, UNREST_PRODUCTS_SPACES_ENDPOINT, UNREST_PRODUCTS_SPACES_KEY_ID, UNREST_PRODUCTS_SPACES_SECRET)"
+            exit 1
+          fi
+          endpoint="${UNREST_PRODUCTS_SPACES_ENDPOINT%/}"
 
           targets=(aarch64-apple-darwin)
           if [[ "$PLATFORMS" != "macos" ]]; then targets+=(x86_64-pc-windows-msvc); fi
-          if [[ "$PLATFORMS" == "all" ]]; then targets+=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu); fi
+          has_linux_arm64=""
+          if [[ "$PLATFORMS" == "all" ]]; then
+            targets+=(x86_64-unknown-linux-gnu)
+            arm_prefix="s3://${UNREST_PRODUCTS_SPACES_BUCKET}/ci-staging/launcher/${RUN_ID}/aarch64-unknown-linux-gnu/"
+            if [[ -n "$(aws s3 ls "$arm_prefix" --endpoint-url "$endpoint" || true)" ]]; then
+              targets+=(aarch64-unknown-linux-gnu)
+              has_linux_arm64="yes"
+            else
+              echo "::notice::No aarch64-unknown-linux-gnu staged in Spaces for run $RUN_ID; shipping Linux x64 only for platforms=all."
+            fi
+          fi
+          echo "has_linux_arm64=$has_linux_arm64" >> "$GITHUB_OUTPUT"
 
           for target in "${targets[@]}"; do
             dir="$RUNNER_TEMP/unsigned/$target"
+            rm -rf "$dir"
             mkdir -p "$dir"
-            gh run download "$RUN_ID" --repo "$SOURCE_REPO" --name "launcher-unsigned-$target" --dir "$dir" \
-              || { echo "::error::run $RUN_ID has no launcher-unsigned-$target artifact"; exit 1; }
+            src="s3://${UNREST_PRODUCTS_SPACES_BUCKET}/ci-staging/launcher/${RUN_ID}/${target}/"
+            echo "Downloading $src"
+            aws s3 cp --recursive "$src" "$dir/" --endpoint-url "$endpoint" \
+              || { echo "::error::Failed to download $src from Spaces"; exit 1; }
+
             sha_file="$dir/source-sha.txt"
             if [[ ! -f "$sha_file" ]]; then
-              echo "::error::launcher-unsigned-$target in run $RUN_ID has no source-sha.txt"; ls -la "$dir"; exit 1
+              echo "::error::$target in run $RUN_ID has no source-sha.txt"; ls -la "$dir"; exit 1
             fi
             built_sha=$(tr -d '[:space:]' < "$sha_file")
             if [[ "$built_sha" != "$SOURCE_SHA" ]]; then
-              echo "::error::launcher-unsigned-$target in run $RUN_ID was built from $built_sha, expected $SOURCE_SHA"; exit 1
+              echo "::error::$target in run $RUN_ID was built from $built_sha, expected $SOURCE_SHA"; exit 1
             fi
-            echo "launcher-unsigned-$target: verified source-sha.txt ($built_sha)"
+
+            sums_file="$dir/SHA256SUMS"
+            if [[ ! -s "$sums_file" ]]; then
+              echo "::error::$target in run $RUN_ID has no non-empty SHA256SUMS"; ls -la "$dir"; exit 1
+            fi
+            (
+              cd "$dir"
+              tr -d '\r' < SHA256SUMS | shasum -a 256 -c -
+              while IFS= read -r -d '' f; do
+                rel="${f#./}"
+                [[ "$rel" == "SHA256SUMS" ]] && continue
+                if ! tr -d '\r' < SHA256SUMS | awk -v name="$rel" '
+                  {
+                    fn = substr($0, 67)
+                    sub(/^\*/, "", fn)
+                    sub(/^\.\//, "", fn)
+                    if (fn == name) found = 1
+                  }
+                  END { exit (found ? 0 : 1) }
+                '; then
+                  echo "::error::$target in run $RUN_ID has file not covered by SHA256SUMS: $rel"
+                  exit 1
+                fi
+              done < <(find . -type f -print0)
+            )
+            echo "$target: verified source-sha.txt ($built_sha) and SHA256SUMS"
           done
 
           # Locate or unpack Unrest.app for signing and/or re-archiving.
@@ -1867,7 +1931,7 @@ jobs:
             fi
           fi
           if [[ -z "$app_dir" || ! -d "$app_dir" ]]; then
-            echo "::error::launcher-unsigned-aarch64-apple-darwin in run $RUN_ID contains no Unrest.app"; ls -lR "$mac_in"; exit 1
+            echo "::error::aarch64-apple-darwin in run $RUN_ID contains no Unrest.app"; ls -lR "$mac_in"; exit 1
           fi
           {
             echo "APP=$app_dir"
@@ -1875,20 +1939,24 @@ jobs:
           } >> "$GITHUB_ENV"
 
           # Stage Windows and Linux packages into clean per-target output folders
-          # (no source-sha.txt or stray files).
+          # (no source-sha.txt, SHA256SUMS, or stray files).
           if [[ "$PLATFORMS" != "macos" ]]; then
             win_in="$RUNNER_TEMP/unsigned/x86_64-pc-windows-msvc"
             win_out="$RUNNER_TEMP/out/x86_64-pc-windows-msvc"
             mkdir -p "$win_out"
             win_exe=$(find "$win_in" -maxdepth 3 -type f -name 'Unrest_*-setup.exe' | head -n 1 || true)
             if [[ -z "$win_exe" ]]; then
-              echo "::error::launcher-unsigned-x86_64-pc-windows-msvc in run $RUN_ID has no Unrest_*-setup.exe"; ls -lR "$win_in"; exit 1
+              echo "::error::x86_64-pc-windows-msvc in run $RUN_ID has no Unrest_*-setup.exe"; ls -lR "$win_in"; exit 1
             fi
             cp "$win_exe" "$win_out/"
           fi
 
           if [[ "$PLATFORMS" == "all" ]]; then
-            for pair in "x86_64-unknown-linux-gnu:amd64" "aarch64-unknown-linux-gnu:aarch64"; do
+            linux_pairs=("x86_64-unknown-linux-gnu:amd64")
+            if [[ "$has_linux_arm64" == "yes" ]]; then
+              linux_pairs+=("aarch64-unknown-linux-gnu:aarch64")
+            fi
+            for pair in "${linux_pairs[@]}"; do
               target="${pair%%:*}"
               arch="${pair##*:}"
               lin_in="$RUNNER_TEMP/unsigned/$target"
@@ -1896,7 +1964,7 @@ jobs:
               mkdir -p "$lin_out"
               appimage=$(find "$lin_in" -maxdepth 3 -type f -name "Unrest_*_${arch}.AppImage" | head -n 1 || true)
               if [[ -z "$appimage" ]]; then
-                echo "::error::launcher-unsigned-$target in run $RUN_ID has no Unrest_*_${arch}.AppImage"; ls -lR "$lin_in"; exit 1
+                echo "::error::$target in run $RUN_ID has no Unrest_*_${arch}.AppImage"; ls -lR "$lin_in"; exit 1
               fi
               cp "$appimage" "$lin_out/"
             done
@@ -1977,7 +2045,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        if: ${{ inputs.platforms == 'all' }}
+        if: ${{ inputs.platforms == 'all' && steps.fetch.outputs.has_linux_arm64 == 'yes' }}
         with:
           name: launcher-aarch64-unknown-linux-gnu
           path: ${{ runner.temp }}/out/aarch64-unknown-linux-gnu/
@@ -2005,6 +2073,9 @@ jobs:
       # "macos": the release holds nothing for Windows or Linux, and no step may
       # expect it. "macos-windows": nothing for Linux. "all": the Linux launcher too.
       PLATFORMS: ${{ inputs.platforms }}
+      # Linux ARM64 is always present when built on GitHub runners (launcher_run_id == ''),
+      # and present for launcher_run_id only when staged in Spaces by the self-hosted run.
+      HAS_LINUX_ARM64: ${{ inputs.platforms == 'all' && (inputs.launcher_run_id == '' || needs.launcher-prebuilt.outputs.has_linux_arm64 == 'yes') && 'yes' || '' }}
       # Set when the launcher of this release lists Awaken.
       AWAKEN_RELEASE: ${{ needs.awaken.result == 'success' && needs.catalog.result == 'success' && inputs.awaken_release || '' }}
     steps:
@@ -2066,7 +2137,9 @@ jobs:
           fi
           if [[ "$PLATFORMS" == "all" ]]; then
             need "Linux x64 launcher AppImage" 'Unrest_*_amd64.AppImage'
-            need "Linux ARM64 launcher AppImage" 'Unrest_*_aarch64.AppImage'
+            if [[ "$HAS_LINUX_ARM64" == "yes" ]]; then
+              need "Linux ARM64 launcher AppImage" 'Unrest_*_aarch64.AppImage'
+            fi
           else
             # Only an "all" release holds anything for Linux.
             stray=$(find . -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*linux*' \) | sort)
@@ -2141,7 +2214,12 @@ jobs:
           # installer, an AppImage is its own update archive.
           archives=("$GITHUB_WORKSPACE/packages/Unrest.app.tar.gz")
           if [[ "$PLATFORMS" != "macos" ]]; then archives+=("$GITHUB_WORKSPACE"/packages/*-setup.exe); fi
-          if [[ "$PLATFORMS" == "all" ]]; then archives+=("$GITHUB_WORKSPACE"/packages/Unrest_*_amd64.AppImage "$GITHUB_WORKSPACE"/packages/Unrest_*_aarch64.AppImage); fi
+          if [[ "$PLATFORMS" == "all" ]]; then
+            archives+=("$GITHUB_WORKSPACE"/packages/Unrest_*_amd64.AppImage)
+            if [[ "$HAS_LINUX_ARM64" == "yes" ]]; then
+              archives+=("$GITHUB_WORKSPACE"/packages/Unrest_*_aarch64.AppImage)
+            fi
+          fi
           for archive in "${archives[@]}"; do
             if [[ ! -f "$archive" ]]; then
               echo "::error::update archive not found: $archive"; ls -l "$GITHUB_WORKSPACE/packages"; exit 1
@@ -2180,9 +2258,14 @@ jobs:
             win=$(entry windows-x86_64 "$(basename "$p"/*-setup.exe)")
             if [[ "$PLATFORMS" == "all" ]]; then
               linux=$(entry linux-x86_64 "$(basename "$p"/Unrest_*_amd64.AppImage)")
-              arm=$(entry linux-aarch64 "$(basename "$p"/Unrest_*_aarch64.AppImage)")
-              jq -n --argjson mac "$mac" --argjson win "$win" --argjson linux "$linux" --argjson arm "$arm" '[$mac, $win, $linux, $arm]' > "$RUNNER_TEMP/artifacts.json"
-              only="--platforms=darwin-aarch64,windows-x86_64,linux-x86_64,linux-aarch64"
+              if [[ "$HAS_LINUX_ARM64" == "yes" ]]; then
+                arm=$(entry linux-aarch64 "$(basename "$p"/Unrest_*_aarch64.AppImage)")
+                jq -n --argjson mac "$mac" --argjson win "$win" --argjson linux "$linux" --argjson arm "$arm" '[$mac, $win, $linux, $arm]' > "$RUNNER_TEMP/artifacts.json"
+                only="--platforms=darwin-aarch64,windows-x86_64,linux-x86_64,linux-aarch64"
+              else
+                jq -n --argjson mac "$mac" --argjson win "$win" --argjson linux "$linux" '[$mac, $win, $linux]' > "$RUNNER_TEMP/artifacts.json"
+                only="--platforms=darwin-aarch64,windows-x86_64,linux-x86_64"
+              fi
             else
               jq -n --argjson mac "$mac" --argjson win "$win" '[$mac, $win]' > "$RUNNER_TEMP/artifacts.json"
               only="--platforms=darwin-aarch64,windows-x86_64"
@@ -2214,7 +2297,11 @@ jobs:
             else signing="NOT signed by Apple: macOS will warn on first open. Right-click the app and choose Open; on macOS 15 or later, try to open it once, then allow it under System Settings > Privacy & Security > Open Anyway."; fi
           else
             if [[ "$PLATFORMS" == "all" ]]; then
-              platforms="For macOS (Apple Silicon), Windows (x64) and Linux (x64 and ARM64). On Linux, make the AppImage executable (chmod +x) and run it; GameGen is not available on Linux."
+              if [[ "$HAS_LINUX_ARM64" == "yes" ]]; then
+                platforms="For macOS (Apple Silicon), Windows (x64) and Linux (x64 and ARM64). On Linux, make the AppImage executable (chmod +x) and run it; GameGen is not available on Linux."
+              else
+                platforms="For macOS (Apple Silicon), Windows (x64) and Linux (x64). On Linux, make the AppImage executable (chmod +x) and run it; GameGen is not available on Linux."
+              fi
             else
               platforms="For macOS (Apple Silicon) and Windows (x64)."
             fi
