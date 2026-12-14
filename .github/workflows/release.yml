@@ -61,8 +61,10 @@ name: release
 #
 #   apple-preflight   try the certificate and the notarization key (a minute,
 #                     alongside the build, so bad settings stop the run early)
-#   gamegen           build GameGen (or gamegen-prebuilt / gamegen-reuse: fetch it)
+#   gamegen           build GameGen (or gamegen-prebuilt / gamegen-reuse /
+#                     gamegen-published: fetch it)
 #   gamegen-apple     Apple-sign GameGen.app, notarize, staple, re-archive
+#                     (skipped for gamegen-published, which reuses already-signed archives)
 #   awaken            (with awaken_release) build Awaken; on the Mac, sign
 #                     Awaken.app, notarize, staple; only then package it
 #   catalog           hash and sign the FINAL GameGen and Awaken archives; write
@@ -94,6 +96,10 @@ on:
         type: string
       reuse_gamegen_from_run:
         description: 'Optional. Run ID of an earlier run of THIS workflow. GameGen is not built again: its packages are taken from that run. They must have been built from the same commit as source_ref and hold the same GameGen version. For retrying signing after a failure.'
+        required: false
+        type: string
+      gamegen_published:
+        description: 'Optional. A published release tag in THIS repository (e.g. v0.1.12) whose already-signed GameGen archives and receipts should be reused without rebuilding or Apple-signing GameGen. Cuts ~25-30 min off launcher-only releases.'
         required: false
         type: string
       platforms:
@@ -167,6 +173,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           RUN: ${{ inputs.gamegen_run_id }}
           REUSE: ${{ inputs.reuse_gamegen_from_run }}
+          PUBLISHED: ${{ inputs.gamegen_published }}
           PLATFORMS: ${{ inputs.platforms }}
           AWAKEN: ${{ inputs.awaken_release }}
         run: |
@@ -176,8 +183,15 @@ jobs:
           if [[ -n "$REUSE" && ! "$REUSE" =~ ^[0-9]+$ ]]; then
             echo "::error::reuse_gamegen_from_run must be a number"; exit 1
           fi
-          if [[ -n "$REUSE" && -n "$RUN" ]]; then
-            echo "::error::give gamegen_run_id or reuse_gamegen_from_run, not both"; exit 1
+          if [[ -n "$PUBLISHED" && ! "$PUBLISHED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::gamegen_published must look like v1.2.3 or v1.2.3-beta.1"; exit 1
+          fi
+          gamegen_sources=0
+          [[ -n "$RUN" ]] && gamegen_sources=$((gamegen_sources + 1))
+          [[ -n "$REUSE" ]] && gamegen_sources=$((gamegen_sources + 1))
+          [[ -n "$PUBLISHED" ]] && gamegen_sources=$((gamegen_sources + 1))
+          if [[ $gamegen_sources -gt 1 ]]; then
+            echo "::error::give at most one of gamegen_run_id, reuse_gamegen_from_run, or gamegen_published"; exit 1
           fi
           if [[ "$REF" != "main" && ! "$REF" =~ ^v[0-9] && ! "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
             echo "::error::source_ref must be main, a v* tag or a commit SHA"; exit 1
@@ -320,6 +334,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           PLATFORMS: ${{ inputs.platforms }}
+          PUBLISHED: ${{ inputs.gamegen_published }}
         run: |
           set -euo pipefail
           script=unrest-launcher/scripts/release/check-release.mjs
@@ -338,10 +353,19 @@ jobs:
           if [[ "$PLATFORMS" == "all" ]] && ! grep -q "linux-aarch64" unrest-launcher/scripts/release/manifest.ts; then
             echo "::error::This source cannot write an update manifest for the Linux ARM64 launcher (scripts/release/manifest.ts has no linux-aarch64), which platforms=all ships. Build a newer commit, or use platforms=macos-windows."; exit 1
           fi
+          if [[ -n "$PUBLISHED" ]]; then
+            if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$PUBLISHED" --jq .tag_name >/dev/null 2>&1; then
+              echo "::error::gamegen_published=$PUBLISHED is not a published release in $GITHUB_REPOSITORY"; exit 1
+            fi
+          fi
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
             --jq '.[] | {tag_name, draft, assets: [.assets[] | {name}]}' | jq -s . > "$RUNNER_TEMP/releases.json"
           status=0
-          node "$script" --tag="$TAG" --releases="$RUNNER_TEMP/releases.json" | tee "$RUNNER_TEMP/check.txt" || status=$?
+          check_args=(--tag="$TAG" --releases="$RUNNER_TEMP/releases.json")
+          if [[ -n "$PUBLISHED" ]]; then
+            check_args+=(--reuse-published-gamegen)
+          fi
+          node "$script" "${check_args[@]}" | tee "$RUNNER_TEMP/check.txt" || status=$?
           grep -E '^(launcher|gamegen)_version=[0-9A-Za-z.-]+$' "$RUNNER_TEMP/check.txt" >> "$GITHUB_OUTPUT" || true
           exit "$status"
 
@@ -399,7 +423,7 @@ jobs:
 
   gamegen:
     needs: validate
-    if: ${{ inputs.gamegen_run_id == '' && inputs.reuse_gamegen_from_run == '' }}
+    if: ${{ inputs.gamegen_run_id == '' && inputs.reuse_gamegen_from_run == '' && inputs.gamegen_published == '' }}
     name: GameGen ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -527,7 +551,7 @@ jobs:
   gamegen-prebuilt:
     name: GameGen from a self-hosted build
     needs: validate
-    if: ${{ inputs.gamegen_run_id != '' }}
+    if: ${{ inputs.gamegen_run_id != '' && inputs.gamegen_published == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -588,7 +612,7 @@ jobs:
   gamegen-reuse:
     name: GameGen from an earlier run
     needs: validate
-    if: ${{ inputs.reuse_gamegen_from_run != '' }}
+    if: ${{ inputs.reuse_gamegen_from_run != '' && inputs.gamegen_published == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -648,6 +672,133 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Fast-path for launcher-only releases (input `gamegen_published`): reuses
+  # the already Apple-signed and product-signed GameGen archives, signatures
+  # and receipts from a published release in THIS repository, skipping both
+  # the GameGen build and `gamegen-apple`. Every archive is verified against
+  # the published release's SHA256SUMS, its receipt, and UNREST_PRODUCT_PUBLIC_KEY.
+  gamegen-published:
+    name: GameGen from published release ${{ inputs.gamegen_published }}
+    needs: validate
+    if: ${{ inputs.gamegen_published != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PUBLISHED: ${{ inputs.gamegen_published }}
+      PLATFORMS: ${{ inputs.platforms }}
+      APPLE: ${{ needs.validate.outputs.apple }}
+      PRODUCT_PUBLIC_KEY: ${{ vars.UNREST_PRODUCT_PUBLIC_KEY }}
+    steps:
+      - name: Install minisign
+        if: ${{ vars.UNREST_PRODUCT_PUBLIC_KEY != '' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends minisign
+
+      - name: Download and verify published GameGen packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pubdir="$RUNNER_TEMP/published"
+          mkdir -p "$pubdir"
+          gh release download "$PUBLISHED" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'SHA256SUMS' --dir "$pubdir" --clobber \
+            || { echo "::error::release $PUBLISHED has no SHA256SUMS asset"; exit 1; }
+
+          if [[ -n "$PRODUCT_PUBLIC_KEY" ]]; then
+            if printf '%s' "$PRODUCT_PUBLIC_KEY" | head -n1 | grep -q '^untrusted comment:'; then
+              printf '%s\n' "$PRODUCT_PUBLIC_KEY" > "$RUNNER_TEMP/product.pub"
+            else
+              printf '%s' "$PRODUCT_PUBLIC_KEY" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/product.pub"
+            fi
+          fi
+
+          verify_sha256sums() {
+            local file="$1" name expected
+            name=$(basename "$file")
+            expected=$(awk -v f="$name" '$2 == f { print $1 }' "$pubdir/SHA256SUMS")
+            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$name is missing or malformed in SHA256SUMS of release $PUBLISHED"; exit 1
+            fi
+            echo "$expected  $file" | sha256sum -c - >/dev/null \
+              || { echo "::error::$name does not match SHA256SUMS of release $PUBLISHED"; exit 1; }
+          }
+
+          targets=(aarch64-apple-darwin)
+          if [[ "$PLATFORMS" != "macos" ]]; then targets+=(x86_64-pc-windows-msvc); fi
+
+          for target in "${targets[@]}"; do
+            dir="$RUNNER_TEMP/gamegen/gamegen-$target"
+            mkdir -p "$dir"
+            receipt_name="gamegen-package-$target.json"
+            gh release download "$PUBLISHED" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$receipt_name" --dir "$dir" --clobber \
+              || { echo "::error::release $PUBLISHED has no $receipt_name"; exit 1; }
+            receipt="$dir/$receipt_name"
+            verify_sha256sums "$receipt"
+
+            if ! jq -e --arg target "$target" \
+              '.productId == "gamegen" and .target == $target and .sourceDirty == false' "$receipt" >/dev/null; then
+              echo "::error::$receipt_name in release $PUBLISHED is not a valid clean GameGen receipt for $target"; exit 1
+            fi
+            if [[ "$target" == "aarch64-apple-darwin" && "$APPLE" == "yes" ]]; then
+              if ! jq -e '.verification.signed == true' "$receipt" >/dev/null; then
+                echo "::error::Apple signing is on, but $receipt_name in release $PUBLISHED is not Apple-signed"; exit 1
+              fi
+            fi
+
+            archive_name="$(jq -r .installLayout.root "$receipt").tar.gz"
+            if [[ ! "$archive_name" =~ ^GameGen-[0-9A-Za-z.-]+-(macos|windows)-[0-9a-z_]+\.tar\.gz$ ]]; then
+              echo "::error::unexpected archive name in $receipt_name: $archive_name"; exit 1
+            fi
+            gh release download "$PUBLISHED" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$archive_name" --dir "$dir" --clobber \
+              || { echo "::error::release $PUBLISHED has no $archive_name"; exit 1; }
+            archive="$dir/$archive_name"
+            verify_sha256sums "$archive"
+            echo "$(jq -r .sha256 "$receipt")  $archive" | sha256sum -c - >/dev/null \
+              || { echo "::error::$archive_name does not match its receipt $receipt_name"; exit 1; }
+
+            if [[ -n "$PRODUCT_PUBLIC_KEY" ]]; then
+              sig_name="$archive_name.sig"
+              gh release download "$PUBLISHED" --repo "$GITHUB_REPOSITORY" \
+                --pattern "$sig_name" --dir "$dir" --clobber \
+                || { echo "::error::release $PUBLISHED has no $sig_name"; exit 1; }
+              sig="$dir/$sig_name"
+              verify_sha256sums "$sig"
+              decoded_sig="$RUNNER_TEMP/decoded-$target.sig"
+              if head -n1 "$sig" | grep -q '^untrusted comment:'; then
+                cp "$sig" "$decoded_sig"
+              else
+                tr -d ' \r\n' < "$sig" | base64 --decode > "$decoded_sig"
+              fi
+              minisign -V -p "$RUNNER_TEMP/product.pub" -m "$archive" -x "$decoded_sig" \
+                || { echo "::error::$sig_name failed minisign verification against UNREST_PRODUCT_PUBLIC_KEY"; exit 1; }
+              rm -f "$decoded_sig"
+            fi
+            echo "Verified $archive_name (GameGen $(jq -r .version "$receipt")) from $PUBLISHED"
+          done
+          ls -lR "$RUNNER_TEMP/gamegen"
+
+      # Passed on under the exact artifact names catalog and draft-release expect.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: gamegen-aarch64-apple-darwin
+          path: ${{ runner.temp }}/gamegen/gamegen-aarch64-apple-darwin/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ inputs.platforms != 'macos' }}
+        with:
+          name: gamegen-x86_64-pc-windows-msvc
+          path: ${{ runner.temp }}/gamegen/gamegen-x86_64-pc-windows-msvc/
+          if-no-files-found: error
+          retention-days: 14
+
   # Tries the Apple settings at the very start, in parallel with the GameGen
   # build, so a wrong certificate, password or notarization key stops the run
   # in a minute instead of after the build. It imports the certificate exactly
@@ -693,7 +844,7 @@ jobs:
   gamegen-apple:
     name: Apple-sign GameGen
     needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse]
-    if: ${{ always() && needs.validate.outputs.apple == 'yes' && needs.apple-preflight.result == 'success' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') }}
+    if: ${{ always() && inputs.gamegen_published == '' && needs.validate.outputs.apple == 'yes' && needs.apple-preflight.result == 'success' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') }}
     runs-on: macos-15
     timeout-minutes: 90
     defaults:
@@ -1207,9 +1358,9 @@ jobs:
     # as they ship. If Apple signing was wanted and failed, this does not run.
     # After awaken, when this run builds it: its archives are signed and listed
     # here too. An Awaken build that failed stops the product list.
-    needs: [apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple, awaken, awaken-windows-package]
+    needs: [apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, awaken, awaken-windows-package]
     # Signed product lists only make sense for a real, tagged release.
-    if: ${{ always() && inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    if: ${{ always() && inputs.tag != '' && vars.UNREST_PRODUCT_PUBLIC_KEY != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success' || needs.gamegen-published.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -1273,15 +1424,19 @@ jobs:
           merge-multiple: true
 
       # The only step that holds the product key. The signer prints key
-      # material, so its output is discarded.
+      # material, so its output is discarded. When `gamegen_published` is set,
+      # the GameGen archives already carry their verified published `.sig` files.
       - name: Sign the GameGen and Awaken archives
+        if: ${{ inputs.gamegen_published == '' || env.AWAKEN == 'yes' }}
         working-directory: unrest-launcher
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UNREST_PRODUCT_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UNREST_PRODUCT_PRIVATE_KEY_PASSWORD }}
+          GAMEGEN_PUBLISHED: ${{ inputs.gamegen_published }}
         run: |
           set -euo pipefail
-          archives=("$RUNNER_TEMP"/gamegen/*.tar.gz)
+          archives=()
+          if [[ -z "$GAMEGEN_PUBLISHED" ]]; then archives+=("$RUNNER_TEMP"/gamegen/*.tar.gz); fi
           if [[ "$AWAKEN" == "yes" ]]; then archives+=("$RUNNER_TEMP"/awaken/*.tar.gz); fi
           for archive in "${archives[@]}"; do
             node scripts/tauri-toolchain/node_modules/@tauri-apps/cli/tauri.js signer sign "$archive" >/dev/null 2>&1 \
@@ -1362,8 +1517,8 @@ jobs:
     # The list is skipped, not failed, when an Awaken build fails, so Awaken is
     # named here too: no launcher is built without the Awaken this run was
     # asked to list.
-    needs: [validate, apple-preflight, catalog, gamegen-prebuilt, gamegen-reuse, gamegen-apple, awaken, awaken-windows-package]
-    if: ${{ always() && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    needs: [validate, apple-preflight, catalog, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, awaken, awaken-windows-package]
+    if: ${{ always() && needs.validate.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && needs.gamegen-prebuilt.result != 'failure' && needs.gamegen-reuse.result != 'failure' && needs.gamegen-published.result != 'failure' && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     name: Launcher ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -1619,10 +1774,10 @@ jobs:
 
   draft-release:
     name: Draft release
-    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-apple, launcher, catalog, awaken, awaken-windows-package]
+    needs: [validate, apple-preflight, gamegen, gamegen-prebuilt, gamegen-reuse, gamegen-published, gamegen-apple, launcher, catalog, awaken, awaken-windows-package]
     # A failed Apple signing stops the release: nothing ships unsigned by accident.
     # So does a failed Awaken build, when this run was asked for Awaken.
-    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && needs.launcher.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
+    if: ${{ always() && inputs.tag != '' && (needs.gamegen.result == 'success' || needs.gamegen-prebuilt.result == 'success' || needs.gamegen-reuse.result == 'success' || needs.gamegen-published.result == 'success') && (needs.gamegen-apple.result == 'success' || needs.gamegen-apple.result == 'skipped') && needs.launcher.result == 'success' && (needs.catalog.result == 'success' || needs.catalog.result == 'skipped') && (needs.apple-preflight.result == 'success' || needs.apple-preflight.result == 'skipped') && (needs.awaken.result == 'success' || needs.awaken.result == 'skipped') && (needs.awaken-windows-package.result == 'success' || needs.awaken-windows-package.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
