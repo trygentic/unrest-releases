@@ -60,7 +60,16 @@ launcher's Awaken downloads answer 404.
 
 Without `awaken_release` no Awaken job runs and the release is as before.
 
-## The product catalog (DamnationX)
+To list an Awaken release that is already published, without building it
+again, use `awaken_published` instead. Its archives are downloaded, checked
+against its `SHA256SUMS.txt` and their signatures, and listed as they are:
+
+```sh
+gh workflow run release.yml --repo trygentic/unrest-releases \
+  -f tag=v0.1.7 -f awaken_published=v0.1.0-beta.2
+```
+
+## The product catalog (DamnationX, GameGen, Awaken)
 
 Launchers built with the `UNREST_PRODUCT_TUF_ROOT` and `UNREST_PRODUCT_TUF_URL`
 variables also read a signed, chunked product catalog in a DigitalOcean Spaces
@@ -71,6 +80,13 @@ bucket. **Publishing to it is live at once**; there is no draft.
 gh workflow run damnationx-catalog.yml --repo trygentic/unrest-releases \
   -f release=v1.6.0-beta.13 \
   -f archives='damnationx-game-and-launcher-1.6.0-beta.13-macos26.2-arm64.tar.gz=<sha256> damnationx-game-and-launcher-1.6.0-beta.13-windows-x64.zip=<sha256>'
+
+# Publish a published GameGen or Awaken release as it is (launchers 0.1.5 and
+# later then offer it without a new launcher; each SHA-256 from the release
+# run's SHA256SUMS or SHA256SUMS.txt):
+gh workflow run product-catalog.yml --repo trygentic/unrest-releases \
+  -f product=awaken -f release=v0.1.0-beta.2 -f min_launcher=0.1.5 \
+  -f archives='Awaken-0.1.0-beta.2-macos-aarch64.tar.gz=<sha256> Awaken-0.1.0-beta.2-windows-x86_64.tar.gz=<sha256>'
 
 # Renew targets and snapshot when "catalog timestamp" says they expire soon:
 gh workflow run catalog-timestamp.yml --repo trygentic/unrest-releases -f resign=true
